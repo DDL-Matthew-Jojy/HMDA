@@ -1,0 +1,455 @@
+"""End-to-end HMDA v2 run: clean -> baseline -> tuned LightGBM -> explain -> audit.
+
+    python -m pipeline.train --tracking required --register
+
+Produces one timestamped run directory containing the cleaned splits, both fitted
+models, the comparison, the explanations and the fairness audit, and (optionally)
+mirrors all of it into Domino managed MLflow plus the Model Registry.
+"""
+import argparse
+from datetime import datetime, timezone
+import importlib.metadata
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import joblib
+import numpy as np
+import pandas as pd
+
+from pipeline import metrics as M
+from pipeline.cleaning import clean_all, feature_frame, sha256, split
+from pipeline.config import (CATEGORICAL_FEATURES, DATASET_DIR, FEATURES, HOLDOUT_YEAR, LEAKY_COLUMNS,
+                             MODEL_NUMERIC, OUTPUT_ROOT, PROTECTED_COLUMNS, SEED, STAGING_DIR, TARGET,
+                             TARGET_NOTE, TRAIN_YEARS, VALIDATION_YEAR, assert_no_leakage)
+from pipeline.explain import logistic_coefficients, shap_report
+from pipeline.fairness import build_report, summary_table, to_frame
+from pipeline.models import LightGBMModel, PlattCalibrated, build_logistic_regression
+
+REGISTERED_MODEL_NAME = os.getenv('HMDA_REGISTERED_MODEL', 'hmda-denial-lightgbm')
+LR_C_GRID = [0.01, 0.1, 1.0, 10.0]
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def git_provenance():
+    def run(*args):
+        try:
+            return subprocess.run(args, cwd=ROOT, capture_output=True, text=True, timeout=15).stdout.strip() or None
+        except Exception:
+            return None
+    return {'commit_sha': run('git', 'rev-parse', 'HEAD'),
+            'branch': run('git', 'rev-parse', '--abbrev-ref', 'HEAD'),
+            'dirty': bool(run('git', 'status', '--porcelain'))}
+
+
+def resolve_data_dir(explicit=None):
+    """Prefer an explicit path, then the mounted Domino Dataset, then local staging."""
+    candidates = [Path(explicit)] if explicit else []
+    candidates += [DATASET_DIR / 'raw', DATASET_DIR, STAGING_DIR / 'raw', STAGING_DIR]
+    for candidate in candidates:
+        if (candidate / f'hmda_{HOLDOUT_YEAR}.parquet').is_file():
+            return candidate
+    raise FileNotFoundError(
+        'No HMDA parquet cohort found. Looked in: ' + ', '.join(str(c) for c in candidates) +
+        '. Attach the Domino Dataset or set HMDA_V2_DATA_DIR.')
+
+
+# ---------------------------------------------------------------------------
+# Modelling steps
+# ---------------------------------------------------------------------------
+def fit_baseline(X_train, y_train, X_validation, y_validation, seed=SEED, grid=LR_C_GRID):
+    """L2 logistic regression; the ridge strength is chosen on validation AUC-PR.
+
+    Tuning the baseline matters: an untuned baseline makes the challenger look
+    better than it is.
+    """
+    trials = []
+    best_model, best_score = None, -np.inf
+    for C in grid:
+        model = build_logistic_regression(C=C, seed=seed)
+        model.fit(X_train, y_train)
+        score = M.threshold_free(y_validation, model.predict_proba(X_validation)[:, 1])['auc_pr']
+        trials.append({'C': C, 'validation_auc_pr': score})
+        if score > best_score:
+            best_model, best_score = model, score
+    return best_model, {'grid': grid, 'selected_C': best_model.named_steps['classifier'].C,
+                        'criterion': 'validation AUC-PR', 'trials': trials}
+
+
+def fit_lightgbm(X_train, y_train, X_validation, y_validation, trials, timeout, sampler,
+                 seed=SEED, patience=15, early_stopping_rounds=150):
+    from pipeline.tuning import tune
+    best_params, best_value, search = tune(X_train, y_train, X_validation, y_validation,
+                                           n_trials=trials, timeout=timeout, sampler=sampler,
+                                           seed=seed, patience=patience,
+                                           early_stopping_rounds=early_stopping_rounds)
+    model = LightGBMModel(params=best_params, seed=seed, early_stopping_rounds=early_stopping_rounds)
+    model.fit(X_train, y_train, X_validation, y_validation)
+    search['refit_best_iteration'] = model.best_iteration_
+    search['best_params'] = best_params
+    return model, search
+
+
+def comparison_table(results):
+    rows = []
+    for name, payload in results.items():
+        holdout = payload['holdout']
+        rows.append({'model': name,
+                     'threshold': holdout['threshold'],
+                     'roc_auc': holdout['roc_auc'],
+                     'auc_pr': holdout['auc_pr'],
+                     'auc_pr_lift_over_prevalence': holdout['auc_pr_lift'],
+                     'denial_recall': holdout['denial_recall'],
+                     'denial_precision': holdout['denial_precision'],
+                     'denial_f1': holdout['denial_f1'],
+                     'false_positive_rate': holdout['false_positive_rate'],
+                     'balanced_accuracy': holdout['balanced_accuracy'],
+                     'accuracy': holdout['accuracy'],
+                     'brier_score': holdout['brier_score'],
+                     'log_loss': holdout['log_loss'],
+                     'validation_auc_pr': payload['validation']['auc_pr']})
+    return pd.DataFrame(rows)
+
+
+def headline(table, paired):
+    """Plain-language verdict, derived from the numbers rather than asserted."""
+    baseline = table[table.model == 'logistic_regression'].iloc[0]
+    challenger = table[table.model == 'lightgbm_tuned'].iloc[0]
+    significant = paired['auc_pr']['excludes_zero']
+    direction = 'higher' if challenger.auc_pr > baseline.auc_pr else 'lower'
+    return (
+        f'On the untouched {HOLDOUT_YEAR} holdout the tuned LightGBM reaches ROC-AUC '
+        f'{challenger.roc_auc:.4f} and AUC-PR {challenger.auc_pr:.4f} against the logistic '
+        f'baseline at {baseline.roc_auc:.4f} / {baseline.auc_pr:.4f}. AUC-PR is {direction} by '
+        f'{abs(challenger.auc_pr - baseline.auc_pr):.4f}, a difference whose 95% paired bootstrap '
+        f"interval {'excludes' if significant else 'includes'} zero. At each model's own "
+        f'validation-selected threshold, denial recall is {challenger.denial_recall:.4f} '
+        f'(LightGBM) versus {baseline.denial_recall:.4f} (baseline), at denial precision '
+        f'{challenger.denial_precision:.4f} versus {baseline.denial_precision:.4f}.')
+
+
+# ---------------------------------------------------------------------------
+# Orchestration
+# ---------------------------------------------------------------------------
+def execute(args):
+    run_dir = Path(args.output_root) / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+                                        + '-' + uuid.uuid4().hex[:8])
+    run_dir.mkdir(parents=True, exist_ok=False)
+    for sub in ['data', 'models', 'reports', 'plots']:
+        (run_dir / sub).mkdir()
+
+    manifest = {
+        'status': 'running', 'started_at': utc_now(), 'run_dir': str(run_dir),
+        'pipeline_version': 'v2', 'target': TARGET, 'target_note': TARGET_NOTE,
+        'git': git_provenance(), 'arguments': {k: str(v) for k, v in vars(args).items()},
+        'domino': {k: os.getenv(k) for k in ['DOMINO_PROJECT_ID', 'DOMINO_PROJECT_NAME',
+                                             'DOMINO_RUN_ID', 'DOMINO_STARTING_USERNAME']},
+        'python': platform.python_version(),
+        'versions': {p: importlib.metadata.version(p) for p in
+                     ['numpy', 'pandas', 'scikit-learn', 'lightgbm', 'optuna', 'shap', 'mlflow', 'pyarrow']},
+        'split': {'train': TRAIN_YEARS, 'validation': VALIDATION_YEAR, 'holdout': HOLDOUT_YEAR},
+        'leakage_policy': LEAKY_COLUMNS,
+        'features': FEATURES,
+        'protected_attributes_excluded_from_features': list(PROTECTED_COLUMNS),
+    }
+
+    mlflow = tracking = None
+    parent_run = None
+    try:
+        # ---------------- data ----------------
+        data_dir = resolve_data_dir(args.data_dir)
+        print(f'[hmda-v2] reading cohort from {data_dir}', flush=True)
+        frame, cleaning_manifest = clean_all(data_dir)
+        manifest['data_dir'] = str(data_dir)
+        manifest['cleaning'] = cleaning_manifest
+        parts = split(frame, TRAIN_YEARS, VALIDATION_YEAR, HOLDOUT_YEAR)
+        for name, part in parts.items():
+            path = run_dir / 'data' / f'{name}.parquet'
+            part.to_parquet(path, index=False)
+            manifest.setdefault('split_files', {})[name] = {'path': str(path), 'rows': int(len(part)),
+                                                            'sha256': sha256(path),
+                                                            'denial_rate': float(part[TARGET].mean())}
+        X = {k: feature_frame(v) for k, v in parts.items()}
+        y = {k: v[TARGET].to_numpy() for k, v in parts.items()}
+        protected = {k: v[list(PROTECTED_COLUMNS)] for k, v in parts.items()}
+        assert_no_leakage(X['train'].columns, 'train.execute')
+
+        if args.tracking != 'off':
+            from pipeline.tracking import client, domino_tags, experiment_name
+            mlflow, tracking, uri = client()
+            mlflow.set_experiment(experiment_name())
+            parent_run = mlflow.start_run(run_name=f'hmda-v2 {datetime.now(timezone.utc):%Y-%m-%d %H:%M}Z',
+                                          tags=domino_tags({'hmda.stage': 'parent'}))
+            manifest['tracking'] = {'uri': uri, 'experiment': experiment_name(),
+                                    'parent_run_id': parent_run.info.run_id, 'status': 'running'}
+            mlflow.log_params({'train_years': str(TRAIN_YEARS), 'validation_year': VALIDATION_YEAR,
+                               'holdout_year': HOLDOUT_YEAR, 'n_features': len(FEATURES),
+                               'target': TARGET, 'seed': args.seed,
+                               'rows_train': len(X['train']), 'rows_validation': len(X['validation']),
+                               'rows_holdout': len(X['holdout'])})
+            mlflow.set_tag('hmda.leaky_fields_removed', ', '.join(sorted(LEAKY_COLUMNS)))
+
+        results = {}
+
+        # ---------------- baseline ----------------
+        print('[hmda-v2] fitting logistic-regression baseline', flush=True)
+        baseline, baseline_search = fit_baseline(X['train'], y['train'], X['validation'],
+                                                 y['validation'], seed=args.seed)
+        baseline_scorer = baseline
+        if args.calibrate:
+            baseline_scorer = PlattCalibrated(baseline).fit(X['validation'], y['validation'])
+            baseline_search['calibration'] = 'Platt scaling fitted on the 2024 validation split'
+        baseline_scores = {k: baseline_scorer.predict_proba(X[k])[:, 1] for k in X}
+        baseline_threshold, baseline_threshold_report = M.select_threshold(
+            y['validation'], baseline_scores['validation'], rule=args.threshold_rule,
+            min_denial_recall=args.min_denial_recall)
+        results['logistic_regression'] = {
+            'validation': M.evaluate(y['validation'], baseline_scores['validation'], baseline_threshold),
+            'holdout': M.evaluate(y['holdout'], baseline_scores['holdout'], baseline_threshold),
+            'search': baseline_search, 'threshold_selection': baseline_threshold_report}
+
+        # ---------------- challenger ----------------
+        print(f'[hmda-v2] tuning LightGBM ({args.sampler}, <= {args.trials} trials, '
+              f'<= {args.timeout}s)', flush=True)
+        challenger, search = fit_lightgbm(X['train'], y['train'], X['validation'], y['validation'],
+                                          trials=args.trials, timeout=args.timeout,
+                                          sampler=args.sampler, seed=args.seed,
+                                          patience=args.patience,
+                                          early_stopping_rounds=args.early_stopping_rounds)
+        if args.calibrate:
+            challenger.calibrate(X['validation'], y['validation'])
+            search['calibration'] = ('Platt scaling fitted on the 2024 validation split; strictly '
+                                     'monotone, so ROC-AUC and AUC-PR are unchanged while Brier score, '
+                                     'log loss and per-group calibration become interpretable')
+        challenger_scores = {k: challenger.score_denial(X[k]) for k in X}
+        challenger_threshold, challenger_threshold_report = M.select_threshold(
+            y['validation'], challenger_scores['validation'], rule=args.threshold_rule,
+            min_denial_recall=args.min_denial_recall)
+        results['lightgbm_tuned'] = {
+            'validation': M.evaluate(y['validation'], challenger_scores['validation'], challenger_threshold),
+            'holdout': M.evaluate(y['holdout'], challenger_scores['holdout'], challenger_threshold),
+            'search': search, 'threshold_selection': challenger_threshold_report}
+
+        # ---------------- comparison ----------------
+        table = comparison_table(results)
+        table.to_csv(run_dir / 'reports/model_comparison.csv', index=False)
+        paired = M.delong_free_comparison(y['holdout'], baseline_scores['holdout'],
+                                          challenger_scores['holdout'], seed=args.seed)
+        intervals = {name: M.bootstrap_ci(y['holdout'],
+                                          baseline_scores['holdout'] if name == 'logistic_regression'
+                                          else challenger_scores['holdout'],
+                                          results[name]['holdout']['threshold'], seed=args.seed)
+                     for name in results}
+        comparison = {'holdout_year': HOLDOUT_YEAR, 'target_note': TARGET_NOTE,
+                      'table': table.to_dict(orient='records'),
+                      'paired_bootstrap_difference': paired,
+                      'bootstrap_intervals': intervals,
+                      'headline': headline(table, paired),
+                      'curves': {'logistic_regression': M.curves(y['holdout'], baseline_scores['holdout']),
+                                 'lightgbm_tuned': M.curves(y['holdout'], challenger_scores['holdout'])},
+                      'caveat': ('Thresholds are selected on 2024 validation data, which is also the '
+                                 'LightGBM tuning and early-stopping set, so validation numbers are '
+                                 'optimistic. The 2025 holdout is scored once with those frozen choices.')}
+        (run_dir / 'reports/model_comparison.json').write_text(json.dumps(comparison, indent=2, default=str))
+        print('[hmda-v2] ' + comparison['headline'], flush=True)
+
+        # ---------------- explanations ----------------
+        print('[hmda-v2] computing SHAP and baseline coefficients', flush=True)
+        shap_payload, shap_values, shap_sample = shap_report(
+            challenger, X['holdout'], protected=protected['holdout'],
+            output_dir=run_dir / 'plots', seed=args.seed,
+            max_rows=args.shap_rows)
+        (run_dir / 'reports/shap_lightgbm.json').write_text(json.dumps(shap_payload, indent=2, default=str))
+        pd.DataFrame(shap_payload['global_ranking']).to_csv(run_dir / 'reports/shap_importance.csv', index=False)
+
+        coefficients = logistic_coefficients(baseline, X['train'], y['train'])
+        (run_dir / 'reports/logistic_coefficients.json').write_text(json.dumps(coefficients, indent=2, default=str))
+        pd.DataFrame(coefficients['terms']).to_csv(run_dir / 'reports/logistic_coefficients.csv', index=False)
+
+        # ---------------- fairness ----------------
+        print('[hmda-v2] building demographic breakdown', flush=True)
+        fairness = {}
+        for name, scores, threshold in [('lightgbm_tuned', challenger_scores['holdout'], challenger_threshold),
+                                        ('logistic_regression', baseline_scores['holdout'], baseline_threshold)]:
+            fairness[name] = build_report(parts['holdout'], scores, threshold,
+                                          X_train=X['train'], protected_train=protected['train'],
+                                          X_holdout=X['holdout'], seed=args.seed,
+                                          bootstrap=not args.no_bootstrap,
+                                          run_proxy_probe=(name == 'lightgbm_tuned' and not args.no_proxy_probe))
+        (run_dir / 'reports/fairness.json').write_text(json.dumps(fairness, indent=2, default=str))
+        summary = summary_table(fairness['lightgbm_tuned'])
+        summary.to_csv(run_dir / 'reports/fairness_summary.csv', index=False)
+        for axis in PROTECTED_COLUMNS:
+            frame_axis = to_frame(fairness['lightgbm_tuned'], axis)
+            if not frame_axis.empty:
+                frame_axis.to_csv(run_dir / f'reports/fairness_{axis}.csv', index=False)
+        manifest['fairness_headline'] = summary.to_dict(orient='records')
+
+        # ---------------- persist models ----------------
+        pipeline_object = challenger.to_sklearn_pipeline()
+        joblib.dump(baseline_scorer, run_dir / 'models/logistic_regression.joblib')
+        joblib.dump(pipeline_object, run_dir / 'models/lightgbm_denial_pipeline.joblib')
+        reloaded = joblib.load(run_dir / 'models/lightgbm_denial_pipeline.joblib')
+        if not np.allclose(reloaded.predict_proba(X['holdout'])[:, 1], challenger_scores['holdout'], atol=0):
+            raise ValueError('Serialized LightGBM pipeline does not reproduce its own holdout scores')
+
+        model_card = {
+            'name': REGISTERED_MODEL_NAME,
+            'task': 'Binary classification of HMDA mortgage application denial',
+            'target': TARGET_NOTE,
+            'features': FEATURES,
+            'numeric_features': MODEL_NUMERIC,
+            'categorical_features': CATEGORICAL_FEATURES,
+            'excluded_leaky_fields': LEAKY_COLUMNS,
+            'excluded_protected_attributes': list(PROTECTED_COLUMNS),
+            'training_years': TRAIN_YEARS, 'validation_year': VALIDATION_YEAR, 'holdout_year': HOLDOUT_YEAR,
+            'hyperparameters': search['best_params'],
+            'best_iteration': challenger.best_iteration_,
+            'operating_threshold': challenger_threshold,
+            'calibration': 'Platt scaling on the 2024 validation split' if args.calibrate else 'none',
+            'threshold_rule': challenger_threshold_report['rule'],
+            'holdout_metrics': {k: results['lightgbm_tuned']['holdout'][k] for k in
+                                ['roc_auc', 'auc_pr', 'denial_recall', 'denial_precision',
+                                 'balanced_accuracy', 'brier_score']},
+            'intended_use': ('Retrospective fair-lending research and monitoring on historical public '
+                             'HMDA records. Not an underwriting system and not a decision service for '
+                             'individual applicants.'),
+            'known_limitations': comparison['caveat'] + ' ' + fairness['lightgbm_tuned']['limitations'],
+            'model_sha256': sha256(run_dir / 'models/lightgbm_denial_pipeline.joblib'),
+        }
+        (run_dir / 'models/model_card.json').write_text(json.dumps(model_card, indent=2, default=str))
+
+        # ---------------- tracking + registry ----------------
+        if mlflow is not None:
+            from pipeline.tracking import domino_tags, flatten_metrics, register_lightgbm
+            for name in results:
+                with mlflow.start_run(run_name=name, nested=True,
+                                      tags=domino_tags({'hmda.stage': 'model', 'hmda.model': name})):
+                    mlflow.log_params({'model': name, 'threshold': results[name]['holdout']['threshold'],
+                                       'threshold_rule': args.threshold_rule})
+                    if name == 'lightgbm_tuned':
+                        mlflow.log_params({f'lgbm.{k}': v for k, v in search['best_params'].items()})
+                        mlflow.log_param('lgbm.best_iteration', challenger.best_iteration_)
+                        mlflow.log_param('tuning.sampler', args.sampler)
+                        mlflow.log_param('tuning.trials_completed', search['trial_states']['COMPLETE'])
+                        mlflow.log_param('tuning.trials_pruned', search['trial_states']['PRUNED'])
+                    else:
+                        mlflow.log_param('lr.C', baseline_search['selected_C'])
+                    mlflow.log_metrics(flatten_metrics('validation', results[name]['validation']))
+                    mlflow.log_metrics(flatten_metrics('holdout', results[name]['holdout']))
+            mlflow.log_metrics({f'holdout.{row["model"]}.{k}': float(row[k])
+                                for row in table.to_dict(orient='records')
+                                for k in ['roc_auc', 'auc_pr', 'denial_recall']
+                                if row[k] is not None})
+            for relative in ['reports/model_comparison.json', 'reports/model_comparison.csv',
+                             'reports/fairness.json', 'reports/fairness_summary.csv',
+                             'reports/shap_lightgbm.json', 'reports/shap_importance.csv',
+                             'reports/logistic_coefficients.json', 'reports/logistic_coefficients.csv',
+                             'models/model_card.json']:
+                mlflow.log_artifact(str(run_dir / relative), artifact_path=str(Path(relative).parent))
+            for plot in sorted((run_dir / 'plots').glob('*.png')):
+                mlflow.log_artifact(str(plot), artifact_path='plots')
+            for axis in PROTECTED_COLUMNS:
+                path = run_dir / f'reports/fairness_{axis}.csv'
+                if path.is_file():
+                    mlflow.log_artifact(str(path), artifact_path='reports')
+
+            if args.register:
+                from mlflow.models.signature import infer_signature
+                example = X['holdout'].head(5)
+                signature = infer_signature(example, challenger_scores['holdout'][:5])
+                info, version = register_lightgbm(
+                    mlflow, pipeline_object, example, signature, args.registered_model_name,
+                    description=(f"HMDA denial classifier (LightGBM, tuned with Optuna). "
+                                 f"Holdout {HOLDOUT_YEAR}: ROC-AUC "
+                                 f"{results['lightgbm_tuned']['holdout']['roc_auc']:.4f}, AUC-PR "
+                                 f"{results['lightgbm_tuned']['holdout']['auc_pr']:.4f}, denial recall "
+                                 f"{results['lightgbm_tuned']['holdout']['denial_recall']:.4f} at "
+                                 f"threshold {challenger_threshold:.2f}. Leaky fields "
+                                 f"(denial_reason*, interest_rate, rate_spread, loan costs, AUS results) "
+                                 f"are excluded by policy; demographics are excluded from features."),
+                    tags={'hmda.pipeline_version': 'v2',
+                          'hmda.holdout_roc_auc': round(results['lightgbm_tuned']['holdout']['roc_auc'], 6),
+                          'hmda.holdout_auc_pr': round(results['lightgbm_tuned']['holdout']['auc_pr'], 6),
+                          'hmda.holdout_denial_recall': round(results['lightgbm_tuned']['holdout']['denial_recall'], 6),
+                          'hmda.threshold': challenger_threshold,
+                          'hmda.model_sha256': model_card['model_sha256']})
+                manifest['registered_model'] = {'name': args.registered_model_name, 'version': version,
+                                                'model_uri': getattr(info, 'model_uri', None)}
+                print(f'[hmda-v2] registered {args.registered_model_name} version {version}', flush=True)
+
+            manifest['tracking']['status'] = 'logged'
+
+        manifest['results'] = {name: {'validation': payload['validation'], 'holdout': payload['holdout']}
+                               for name, payload in results.items()}
+        manifest['comparison_headline'] = comparison['headline']
+        manifest['model_card'] = model_card
+        manifest['artifact_sha256'] = {str(p.relative_to(run_dir)): sha256(p)
+                                       for p in sorted(run_dir.rglob('*')) if p.is_file()}
+        manifest['status'] = 'succeeded'
+    except Exception as error:
+        manifest.update(status='failed', error=f'{type(error).__name__}: {error}')
+        raise
+    finally:
+        manifest['finished_at'] = utc_now()
+        (run_dir / 'run.json').write_text(json.dumps(manifest, indent=2, default=str))
+        if parent_run is not None:
+            try:
+                mlflow.set_tag('hmda.status', manifest['status'])
+                mlflow.log_artifact(str(run_dir / 'run.json'))
+                mlflow.end_run(status='FINISHED' if manifest['status'] == 'succeeded' else 'FAILED')
+            except Exception as tracking_error:
+                print(f'[hmda-v2] tracking teardown failed: {tracking_error}', file=sys.stderr, flush=True)
+        print(f"HMDA v2 pipeline {manifest['status'].upper()}: {run_dir}", flush=True)
+    return run_dir, manifest
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--data-dir', default=None, help='Directory holding hmda_<year>.parquet')
+    p.add_argument('--output-root', default=str(OUTPUT_ROOT))
+    p.add_argument('--trials', type=int, default=40, help='Optuna trial budget')
+    p.add_argument('--timeout', type=int, default=1800, help='Optuna wall-clock budget in seconds')
+    p.add_argument('--sampler', choices=['tpe', 'random'], default='tpe',
+                   help='tpe = Optuna TPE; random = plain random search over the same space')
+    p.add_argument('--patience', type=int, default=15, help='Stop the study after N non-improving trials')
+    p.add_argument('--early-stopping-rounds', type=int, default=150)
+    p.add_argument('--threshold-rule', choices=['denial_f1', 'balanced_accuracy'], default='denial_f1')
+    p.add_argument('--min-denial-recall', type=float, default=None,
+                   help='Optional recall floor applied during threshold selection')
+    p.add_argument('--shap-rows', type=int, default=10000)
+    p.add_argument('--seed', type=int, default=SEED)
+    p.add_argument('--tracking', choices=['off', 'required'], default='off')
+    p.add_argument('--register', action='store_true', help='Create a Domino Model Registry version')
+    p.add_argument('--registered-model-name', default=REGISTERED_MODEL_NAME)
+    p.add_argument('--no-calibrate', dest='calibrate', action='store_false',
+                   help='Skip Platt scaling; raw class-weighted scores stay uncalibrated')
+    p.add_argument('--no-bootstrap', action='store_true')
+    p.add_argument('--no-proxy-probe', action='store_true')
+    return p
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    if args.register and args.tracking == 'off':
+        raise SystemExit('--register requires --tracking required')
+    execute(args)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        print(f'HMDA v2 pipeline FAILED: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
+        raise SystemExit(1)

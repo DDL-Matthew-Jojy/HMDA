@@ -2,7 +2,36 @@
 
 Historical Lending Analytics, Model Intelligence & Fair-Lending Monitoring.
 
-A React + TypeScript + Tailwind/Recharts dashboard served by one FastAPI process. It reads the existing Domino Dataset without modifying it. This is historical research and monitoring, **not underwriting**. No individual decision endpoint is provided.
+A React + TypeScript + Tailwind/Recharts dashboard served by one FastAPI process, plus a leakage-free modelling pipeline (`pipeline/`) with a logistic baseline, an Optuna-tuned LightGBM challenger, SHAP explanations and a wide fair-lending audit. This is historical research and monitoring, **not underwriting**.
+
+## v2 modelling pipeline — start here
+
+```bash
+python -m pipeline.train --tracking required --register   # clean -> baseline -> tuned LightGBM -> explain -> audit
+python jobs/build_hmda_dataset.py --archive HMDA-project.zip   # publish raw + cleaned data to the Domino Dataset
+python jobs/preflight_check.py --mode all                 # pre-training gate (schema, leakage, balance, drift)
+python jobs/preflight_check.py --mode leakage             # the deliberate failed-Job demo
+python scripts/domino_ops.py status                       # jobs, registered models, model APIs
+```
+
+| | |
+|---|---|
+| **Target** | `denied` = `action_taken == 3` (~8.7% prevalence), so AUC-PR and recall describe denials rather than the 91% majority class |
+| **Leakage removed** | `denial_reason_1..4`, `interest_rate`, `rate_spread`, loan-cost fields, `purchaser_type`, `hoepa_status`, `aus_1..5` — enforced by `assert_no_leakage()` on every model input, the scoring path and a standalone Job gate |
+| **Also excluded** | race / ethnicity / sex / age (kept for the audit, never features) and `lei` / tract / county identifiers |
+| **Models** | tuned L2 logistic baseline; LightGBM tuned by Optuna with three stopping rules (per-trial early stopping, median pruning, study patience + timeout); both Platt-calibrated on validation |
+| **Compared on** | ROC-AUC, AUC-PR (vs prevalence baseline) and denial recall, with per-model bootstrap intervals and a **paired** bootstrap of the difference |
+| **Explained by** | TreeSHAP (global ranking, beeswarm, dependence, and mean SHAP **per demographic group**) and logistic coefficients with odds ratios, Wald z and 95% intervals |
+| **Audited across** | race, ethnicity, sex and age, plus race x sex / race x ethnicity / age x race intersections — adverse impact ratio with four-fifths flags and bootstrap intervals, statistical parity, equal opportunity, equalised odds, predictive parity, treatment equality, per-group AUC and calibration, and a **proxy probe** measuring how much of each protected attribute the model's own features recover |
+| **Domino surfaces** | Dataset (`raw/` + `clean/`), Jobs (training + preflight gate + failure demo), Experiments (nested MLflow runs), Registered Model `hmda-denial-lightgbm`, Model API `model.py:predict` |
+
+Full write-up: [docs/V2_PIPELINE.md](docs/V2_PIPELINE.md). Failed-Job runbook:
+[docs/FAILED_JOBS.md](docs/FAILED_JOBS.md). The Model API scores historical
+research records for monitoring; it is not an underwriting service and must not
+decide a real application.
+
+Everything below documents the v1 dashboard, its saved models and its API
+contracts, which v2 leaves untouched.
 
 ## Complete training workflow and handoff
 

@@ -1,0 +1,18 @@
+# Compute Environment for the v2 pipeline, the Jobs and the Model API.
+# Install into the project's default Compute Environment:
+#   RUN pip install -r requirements-v2.txt
+pandas==2.3.2
+numpy==2.5.2
+pyarrow==21.0.0
+scikit-learn==1.7.2
+scipy==1.16.2
+joblib==1.5.3
+lightgbm==4.6.0
+optuna==5.1.0
+shap==0.54.1
+matplotlib==3.11.0
+mlflow==3.3.2
+# Model APIs are served by uwsgi; the default environment must provide it.
+uwsgi
+# Domino SDK, used only by scripts/domino_ops.py (not needed at inference time).
+dominodatalab==2.2.0
