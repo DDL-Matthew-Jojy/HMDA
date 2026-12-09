@@ -3,7 +3,9 @@
     python scripts/domino_ops.py push-dataset            # files appear under Data -> Datasets
     python scripts/domino_ops.py run-job --command "..."  # start a Job
     python scripts/domino_ops.py demo-failed-job          # start the deliberate failure demo
-    python scripts/domino_ops.py publish-endpoint         # publish model.py:predict as a Model API
+    python scripts/domino_ops.py push-code                # bridge: ship code via the Dataset
+    python scripts/domino_ops.py publish-endpoint --registered-model-version 3
+    python scripts/domino_ops.py endpoint-status          # Model API build/deploy state
     python scripts/domino_ops.py status                   # jobs, registered models, endpoints
 
 Uses the API key Domino injects into the execution; no credentials are stored.
@@ -65,14 +67,67 @@ def push_dataset(args):
     if not source.is_dir():
         raise SystemExit(f'{source} does not exist. Run jobs/build_hmda_dataset.py --dataset-dir {source} first.')
 
+    # The SDK derives `resumableRelativePath` from the process working directory.
+    # Uploading an absolute path from elsewhere produces a `../..`-prefixed path
+    # that the server rejects with HTTP 400, so run from the source directory.
+    previous = os.getcwd()
     uploaded = []
-    for child in sorted(source.iterdir()):
-        relative = child.name if child.is_dir() else ''
-        print(f'[domino] uploading {child} -> {args.dataset}/{relative or child.name}', flush=True)
-        handle.datasets_upload_files(target, str(child), file_upload_setting='Overwrite',
-                                     target_relative_path=relative or None)
-        uploaded.append(str(child))
+    try:
+        os.chdir(source)
+        for child in sorted(Path('.').iterdir()):
+            # No `target_relative_path`: the SDK already derives the destination from
+            # the cwd-relative path, and passing both makes the server reject the
+            # session with "destination directory does not exist".
+            print(f'[domino] uploading {child} -> {args.dataset}/{child}', flush=True)
+            handle.datasets_upload_files(target, str(child), file_upload_setting='Overwrite')
+            uploaded.append(str(child))
+    finally:
+        os.chdir(previous)
     print(json.dumps({'dataset': args.dataset, 'dataset_id': target, 'uploaded': uploaded}, indent=2))
+
+
+CODE_PATHS = ['pipeline', 'jobs', 'scripts', 'model.py', 'requirements-v2.txt']
+DATASET_CODE_DIR = '/mnt/data/{dataset}/code'
+
+
+def push_code(args):
+    """Ship the pipeline source to the Dataset so Jobs can run it without Git.
+
+    Jobs in a Git-based project run the code at a pushed commit. When the
+    project's Git credential is read-only - which is the case whenever Domino
+    provisions a fine-grained PAT without `Contents: Read and write` - nothing
+    can be pushed, and the Jobs would run stale code without saying so.
+
+    This copies the packages into the project Dataset instead, so a Job can run
+    them with `PYTHONPATH=/mnt/data/<dataset>/code`. It is a bridge, not the
+    destination: once the credential can push, run the Jobs against the branch
+    and drop the PYTHONPATH prefix.
+    """
+    import shutil
+    import tempfile
+
+    handle = client()
+    target = dataset_id(handle, args.dataset)
+    staging = Path(tempfile.mkdtemp(prefix='hmda-code-')) / 'code'
+    staging.mkdir(parents=True)
+    for name in CODE_PATHS:
+        source = ROOT / name
+        if not source.exists():
+            continue
+        if source.is_dir():
+            shutil.copytree(source, staging / name, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        else:
+            shutil.copyfile(source, staging / name)
+    previous = os.getcwd()
+    try:
+        os.chdir(staging.parent)
+        print(f'[domino] uploading code -> {args.dataset}/code', flush=True)
+        handle.datasets_upload_files(target, 'code', file_upload_setting='Overwrite')
+    finally:
+        os.chdir(previous)
+    prefix = DATASET_CODE_DIR.format(dataset=args.dataset)
+    print(json.dumps({'dataset': args.dataset, 'code_dir': prefix,
+                      'run_jobs_with': f'PYTHONPATH={prefix} python {prefix}/<script>'}, indent=2))
 
 
 def run_job(args):
@@ -94,19 +149,52 @@ def run_job(args):
 
 
 def demo_failed_job(args):
-    args.command = f'python jobs/preflight_check.py --mode {args.fault}'
+    prefix = f'PYTHONPATH={DATASET_CODE_DIR.format(dataset=args.dataset)} ' if args.from_dataset else ''
+    script = (f'{DATASET_CODE_DIR.format(dataset=args.dataset)}/jobs/preflight_check.py'
+              if args.from_dataset else 'jobs/preflight_check.py')
+    args.command = f'{prefix}python {script} --mode {args.fault}'
     args.title = f'HMDA preflight — deliberate {args.fault} failure (demo)'
     return run_job(args)
 
 
 def publish_endpoint(args):
-    handle = client()
-    environment = args.environment_id or handle.get_default_environment()['id']
-    result = handle.model_publish(file='model.py', function='predict',
-                                  environment_id=environment, name=args.name,
-                                  description=args.description)
+    """Publish a Model API, either from the Model Registry or from `model.py`.
+
+    `POST /v1/models` accepts *either* `file` + `function` *or*
+    `registeredModelName` + `registeredModelVersion`. The registry route is the
+    default because it needs nothing in Git: the MLflow model already carries the
+    fitted pipeline and, via `code_paths`, the `pipeline` package itself. Use
+    `--from-file` once `model.py` is on the branch the project builds from - that
+    route gives the richer response envelope (approval probability, the frozen
+    threshold, per-request top factors) that the registry's generic scoring
+    interface does not.
+    """
+    if args.from_file:
+        handle = client()
+        environment = args.environment_id or handle.get_default_environment()['id']
+        result = handle.model_publish(file='model.py', function='predict',
+                                      environment_id=environment, name=args.name,
+                                      description=args.description)
+    else:
+        payload = {'projectId': os.environ['DOMINO_PROJECT_ID'], 'name': args.name,
+                   'description': args.description,
+                   'registeredModelName': args.registered_model_name,
+                   'registeredModelVersion': args.registered_model_version}
+        if args.environment_id:
+            payload['environmentId'] = args.environment_id
+        result = api('/v1/models', method='POST', payload=payload)
     print(json.dumps(result, indent=2))
     return result
+
+
+def endpoint_status(args):
+    """Model APIs in this project, with build/deploy state."""
+    project = os.environ['DOMINO_PROJECT_ID']
+    models = api(f'/v4/modelManager/getModels?projectId={project}')
+    print(json.dumps([{'name': m['name'], 'id': m['id'],
+                       'active_version': m.get('activeVersionNumber'),
+                       'status': m.get('activeVersionStatus')} for m in models], indent=2))
+    return models
 
 
 def status(args):
@@ -143,6 +231,10 @@ def parser():
     push.add_argument('--source', default='/mnt/artifacts/hmda-dataset-staging')
     push.set_defaults(handler=push_dataset)
 
+    code = sub.add_parser('push-code', help='Ship the pipeline source to the Dataset (read-only-Git bridge)')
+    code.add_argument('--dataset', default=DEFAULT_DATASET)
+    code.set_defaults(handler=push_code)
+
     job = sub.add_parser('run-job', help='Start a Domino Job')
     job.add_argument('--command', required=True)
     job.add_argument('--title', default='HMDA job')
@@ -153,6 +245,9 @@ def parser():
 
     fail = sub.add_parser('demo-failed-job', help='Start the deliberate preflight failure')
     fail.add_argument('--fault', choices=['leakage', 'schema', 'class_balance', 'drift'], default='leakage')
+    fail.add_argument('--from-dataset', action='store_true',
+                      help='Run the Dataset copy of the code (see push-code) instead of the Git checkout')
+    fail.add_argument('--dataset', default=DEFAULT_DATASET)
     fail.add_argument('--hardware-tier', default=None)
     fail.add_argument('--branch', default=None)
     fail.add_argument('--wait', action='store_true')
@@ -164,7 +259,16 @@ def parser():
                           default='HMDA denial-risk classifier (LightGBM, Optuna-tuned). '
                                   'Historical fair-lending research only; not underwriting.')
     endpoint.add_argument('--environment-id', default=None)
+    endpoint.add_argument('--registered-model-name', default='hmda-denial-lightgbm')
+    endpoint.add_argument('--registered-model-version', type=int, default=None,
+                          help='Registry version to serve; required unless --from-file')
+    endpoint.add_argument('--from-file', action='store_true',
+                          help='Publish model.py:predict instead of a registry version '
+                               '(requires the file on the branch the project builds from)')
     endpoint.set_defaults(handler=publish_endpoint)
+
+    endpoint_state = sub.add_parser('endpoint-status', help='Show Model API build/deploy state')
+    endpoint_state.set_defaults(handler=endpoint_status)
 
     state = sub.add_parser('status', help='Show jobs, registered models and model APIs')
     state.set_defaults(handler=status)

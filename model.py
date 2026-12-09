@@ -74,7 +74,11 @@ def _load():
 
 
 def _contributions(model, frame, feature_names, top_n=3):
-    """Per-row feature contributions from LightGBM (`pred_contrib`), no SHAP import."""
+    """Per-row feature contributions from LightGBM (`pred_contrib`), no SHAP import.
+
+    Same mechanism the registered pyfunc scorer uses (`pipeline.serving`); this
+    route just returns it as structured JSON rather than flattened strings.
+    """
     try:
         classifier = model.named_steps['classifier']
         cast = model.named_steps['cast']

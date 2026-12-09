@@ -78,11 +78,22 @@ def log_json(mlflow, name, payload, directory=None):
 
 
 def register_lightgbm(mlflow, pipeline_object, example, signature, registered_model_name,
-                      artifact_path='model', description=None, tags=None, code_paths=None):
-    """Log the fitted pipeline and create a Model Registry version from it."""
-    info = mlflow.sklearn.log_model(
-        sk_model=pipeline_object,
+                      artifact_path='model', description=None, tags=None, code_paths=None,
+                      threshold=0.5, metadata=None):
+    """Log the scorer and create a Model Registry version from it.
+
+    Logged as a pyfunc rather than a bare sklearn model: a Domino Model API
+    served from the registry calls `predict()`, and the sklearn flavour would
+    answer a 0/1 class label while forcing callers to rebuild the feature
+    engineering themselves. The pyfunc wrapper takes raw application fields and
+    answers with the calibrated probability, the flag at the frozen threshold and
+    the drivers. `code_paths` ships the `pipeline` package so the cleaning code
+    travels with the model.
+    """
+    from pipeline.serving import HMDADenialScorer
+    info = mlflow.pyfunc.log_model(
         name=artifact_path,
+        python_model=HMDADenialScorer(pipeline_object, threshold, metadata),
         signature=signature,
         input_example=example,
         registered_model_name=registered_model_name,
@@ -90,7 +101,9 @@ def register_lightgbm(mlflow, pipeline_object, example, signature, registered_mo
         pip_requirements=['lightgbm==%s' % __import__('lightgbm').__version__,
                           'scikit-learn==%s' % __import__('sklearn').__version__,
                           'pandas==%s' % __import__('pandas').__version__,
-                          'numpy==%s' % __import__('numpy').__version__],
+                          'numpy==%s' % __import__('numpy').__version__,
+                          'scipy==%s' % __import__('scipy').__version__,
+                          'pyarrow==%s' % __import__('pyarrow').__version__],
     )
     from mlflow import MlflowClient
     handle = MlflowClient()

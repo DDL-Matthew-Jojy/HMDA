@@ -367,10 +367,13 @@ def execute(args):
 
             if args.register:
                 from mlflow.models.signature import infer_signature
-                example = X['holdout'].head(5)
-                signature = infer_signature(example, challenger_scores['holdout'][:5])
+                from pipeline.serving import HMDADenialScorer, scoring_example
+                example = scoring_example()
+                scorer = HMDADenialScorer(pipeline_object, challenger_threshold, model_card)
+                signature = infer_signature(example, scorer.predict(None, example))
                 info, version = register_lightgbm(
                     mlflow, pipeline_object, example, signature, args.registered_model_name,
+                    threshold=challenger_threshold, metadata=model_card,
                     description=(f"HMDA denial classifier (LightGBM, tuned with Optuna). "
                                  f"Holdout {HOLDOUT_YEAR}: ROC-AUC "
                                  f"{results['lightgbm_tuned']['holdout']['roc_auc']:.4f}, AUC-PR "

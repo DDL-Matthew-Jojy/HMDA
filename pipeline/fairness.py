@@ -36,6 +36,256 @@ MIN_GROUP = 100
 MIN_DENIALS = 30
 MIN_INTERSECTION = 150
 
+FOUR_FIFTHS = 0.80
+
+# ---------------------------------------------------------------------------
+# Named metric glossary
+# ---------------------------------------------------------------------------
+# A reviewer should be able to find the regulator-recognised metric by the name
+# the regulator uses. The computation already existed under research names
+# (`adverse_impact_ratio`, `statistical_parity_difference`,
+# `equal_opportunity_difference`); the canonical names below are emitted
+# alongside, and ALIASES records which legacy key each one duplicates so nothing
+# downstream breaks. Every key the report emits in a `comparisons` row or a
+# group row has an entry here; tests enforce that.
+FAIRNESS_METRIC_GLOSSARY = {
+    'disparate_impact_ratio': {
+        'definition': ('selection rate of the protected group divided by the selection rate of the '
+                       'reference group, where "selected" means the favourable outcome - here the '
+                       "model's predicted approval (score < threshold)."),
+        'corresponds_to': ('Disparate impact / adverse impact ratio, EEOC Uniform Guidelines on '
+                           'Employee Selection Procedures (29 CFR 1607.4(D)); in fair lending it is '
+                           'the standard first-pass screen for ECOA effects-test exposure.'),
+        'how_to_read': ('1.0 means the group is approved at the same rate as the reference group. '
+                        'Below 1.0 means a lower approval rate; above 1.0 a higher one.'),
+        'failure_threshold': ('< 0.80 trips the four-fifths rule. The rule is a screening heuristic, '
+                              'not a legal test: passing it does not establish compliance and failing '
+                              'it does not establish liability.'),
+        'alias_of': 'adverse_impact_ratio',
+        'side': 'model',
+    },
+    'approval_rate_gap': {
+        'definition': ("predicted approval rate of the group minus the predicted approval rate of "
+                       'the reference group (percentage points, expressed as a proportion).'),
+        'corresponds_to': ('Statistical parity / demographic parity difference, stated on the '
+                           'approval side because that is the favourable outcome in lending.'),
+        'how_to_read': ('0 is parity. Negative means the group is approved less often than the '
+                        'reference group at this threshold.'),
+        'failure_threshold': ('No regulatory threshold. Read it next to the disparate impact ratio: '
+                              'the ratio can look benign when base rates are high even though the '
+                              'absolute gap affects many applicants.'),
+        'alias_of': None,
+        'side': 'model',
+    },
+    'denial_rate_gap': {
+        'definition': 'predicted denial rate of the group minus that of the reference group.',
+        'corresponds_to': 'Statistical parity difference (denial framing); the negation of approval_rate_gap.',
+        'how_to_read': '0 is parity; positive means the model flags the group for denial more often.',
+        'failure_threshold': 'None defined in regulation.',
+        'alias_of': 'statistical_parity_difference',
+        'side': 'model',
+    },
+    'true_positive_rate_gap': {
+        'definition': ('denial recall (P(predicted denial | actually denied)) of the group minus '
+                       'that of the reference group.'),
+        'corresponds_to': ('Equal opportunity difference (Hardt, Price & Srebro 2016). An error-side '
+                           'measure: it conditions on the actual outcome, so unlike the disparate '
+                           'impact ratio it is not driven by differing base rates.'),
+        'how_to_read': ('0 means the model detects true denials equally well in both groups. '
+                        'Negative means genuine denials in this group are caught less often, i.e. the '
+                        'model is less accurate where it matters for that group.'),
+        'failure_threshold': ('No regulatory threshold. Research practice treats |gap| > 0.10 as '
+                              'material; we report the raw value rather than a pass/fail.'),
+        'alias_of': 'equal_opportunity_difference',
+        'side': 'model',
+    },
+    'false_positive_rate_gap': {
+        'definition': ('false positive rate (P(predicted denial | actually approved)) of the group '
+                       'minus that of the reference group.'),
+        'corresponds_to': 'The second half of equalised odds.',
+        'how_to_read': 'Positive means creditworthy applicants in this group are wrongly flagged more often.',
+        'failure_threshold': 'None defined in regulation.',
+        'alias_of': 'false_positive_rate_difference',
+        'side': 'model',
+    },
+    'equalised_odds_max_difference': {
+        'definition': 'the larger of |true_positive_rate_gap| and |false_positive_rate_gap|.',
+        'corresponds_to': 'Equalised odds (Hardt et al. 2016).',
+        'how_to_read': '0 means both error rates match the reference group. Larger is worse.',
+        'failure_threshold': 'None defined in regulation.',
+        'alias_of': None,
+        'side': 'model',
+    },
+    'historical_disparate_impact_ratio': {
+        'definition': ('observed approval rate of the group in the HMDA record divided by that of '
+                       'the reference group - computed from `action_taken`, with no model involved.'),
+        'corresponds_to': ('The same adverse impact ratio applied to the lending decisions actually '
+                           'made by the reporting institutions. This is DATA bias.'),
+        'how_to_read': ('Below 1.0 means the group was historically approved less often. It describes '
+                        'the market, not our model.'),
+        'failure_threshold': 'Same four-fifths screen, applied to the data rather than the model.',
+        'alias_of': None,
+        'side': 'data',
+    },
+    'historical_approval_rate_gap': {
+        'definition': 'observed approval rate of the group minus that of the reference group.',
+        'corresponds_to': 'Observed (data) approval-rate gap; the baseline that model gaps are compared against.',
+        'how_to_read': 'Negative means the group was approved less often in the historical record.',
+        'failure_threshold': 'None.',
+        'alias_of': None,
+        'side': 'data',
+    },
+    'historical_denial_rate_gap': {
+        'definition': 'observed denial rate of the group minus that of the reference group.',
+        'corresponds_to': 'Observed (data) denial-rate gap. See pipeline.bias_decomposition for the confounder-adjusted version.',
+        'how_to_read': ('Positive means the group was denied more often historically. This is the raw, '
+                        'unadjusted gap: it conditions on nothing and is not evidence of discrimination.'),
+        'failure_threshold': 'None.',
+        'alias_of': 'historical_denial_rate_difference',
+        'side': 'data',
+    },
+    'precision_gap': {
+        'definition': 'denial precision (P(actually denied | predicted denial)) of the group minus that of the reference group.',
+        'corresponds_to': 'Predictive parity / sufficiency (Chouldechova 2017).',
+        'how_to_read': 'Negative means a denial flag for this group is less often correct.',
+        'failure_threshold': 'None defined in regulation.',
+        'alias_of': 'predictive_parity_difference',
+        'side': 'model',
+    },
+    'calibration_ratio_gap': {
+        'definition': 'calibration ratio of the group minus that of the reference group.',
+        'corresponds_to': 'Group-wise calibration / test fairness (Cleary 1968).',
+        'how_to_read': ('Negative means the model under-states this group\'s denial risk relative to '
+                        'the reference group. Under-prediction for a high-denial group is a model '
+                        'quality defect, not a favour to that group.'),
+        'failure_threshold': 'None defined in regulation.',
+        'alias_of': 'calibration_ratio_difference',
+        'side': 'model',
+    },
+    'auc_gap': {
+        'definition': 'per-group ROC-AUC minus that of the reference group.',
+        'corresponds_to': 'Group-wise discrimination performance; an accuracy-equity measure.',
+        'how_to_read': 'Negative means the model ranks risk less well inside this group.',
+        'failure_threshold': 'None.',
+        'alias_of': 'roc_auc_difference',
+        'side': 'model',
+    },
+    'mean_score_gap': {
+        'definition': 'mean predicted denial probability of the group minus that of the reference group.',
+        'corresponds_to': 'Threshold-free version of the denial-rate gap.',
+        'how_to_read': 'Positive means the model scores the group as riskier on average, independently of the operating point.',
+        'failure_threshold': 'None.',
+        'alias_of': 'mean_score_difference',
+        'side': 'model',
+    },
+    'four_fifths_flag': {
+        'definition': 'True when disparate_impact_ratio < 0.80.',
+        'corresponds_to': 'EEOC four-fifths rule, 29 CFR 1607.4(D).',
+        'how_to_read': 'A screening flag only. False is not a clean bill of health.',
+        'failure_threshold': 'True is the flag.',
+        'alias_of': None,
+        'side': 'model',
+    },
+    'predicted_denial_rate_p_value': {
+        'definition': 'two-sided two-proportion z-test on predicted denial counts, group vs reference.',
+        'corresponds_to': 'Statistical significance of the selection-rate difference; courts and examiners often look for ~2 standard deviations.',
+        'how_to_read': ('Small values mean the selection-rate difference is unlikely under sampling '
+                        'noise alone. No multiple-comparison correction is applied, and significance '
+                        'is not materiality.'),
+        'failure_threshold': 'None; reported, not thresholded.',
+        'alias_of': None,
+        'side': 'model',
+    },
+    # --- per-group rate metrics ------------------------------------------
+    'actual_denial_rate': {
+        'definition': 'share of the group denied in the HMDA record.',
+        'corresponds_to': 'Observed outcome rate (data side).',
+        'how_to_read': 'The historical base rate. Differences across groups are the data bias the model inherits.',
+        'failure_threshold': 'None.', 'alias_of': None, 'side': 'data',
+    },
+    'actual_approval_rate': {
+        'definition': '1 - actual_denial_rate.',
+        'corresponds_to': 'Observed selection rate (data side).',
+        'how_to_read': 'The numerator/denominator of the historical disparate impact ratio.',
+        'failure_threshold': 'None.', 'alias_of': None, 'side': 'data',
+    },
+    'predicted_denial_rate': {
+        'definition': 'share of the group the model flags at the chosen threshold.',
+        'corresponds_to': 'Model selection rate (denial framing).',
+        'how_to_read': 'Depends on the threshold; always read with the threshold stated.',
+        'failure_threshold': 'None.', 'alias_of': None, 'side': 'model',
+    },
+    'predicted_approval_rate': {
+        'definition': '1 - predicted_denial_rate.',
+        'corresponds_to': 'Model selection rate (favourable outcome); the numerator of the disparate impact ratio.',
+        'how_to_read': 'Depends on the threshold.',
+        'failure_threshold': 'None.', 'alias_of': None, 'side': 'model',
+    },
+    'denial_recall': {
+        'definition': 'P(predicted denial | actually denied) inside the group.',
+        'corresponds_to': 'True positive rate; the input to true_positive_rate_gap.',
+        'how_to_read': 'Higher means genuine denials are caught more often in this group.',
+        'failure_threshold': 'None.', 'alias_of': None, 'side': 'model',
+    },
+    'denial_precision': {
+        'definition': 'P(actually denied | predicted denial) inside the group.',
+        'corresponds_to': 'Positive predictive value; the input to precision_gap.',
+        'how_to_read': 'Higher means a denial flag is more often right for this group.',
+        'failure_threshold': 'None.', 'alias_of': None, 'side': 'model',
+    },
+    'false_positive_rate': {
+        'definition': 'P(predicted denial | actually approved) inside the group.',
+        'corresponds_to': 'Type I error rate; the input to false_positive_rate_gap.',
+        'how_to_read': 'Higher means more creditworthy applicants in this group are wrongly flagged.',
+        'failure_threshold': 'None.', 'alias_of': None, 'side': 'model',
+    },
+    'false_negative_rate': {
+        'definition': 'P(predicted approval | actually denied) inside the group.',
+        'corresponds_to': 'Type II error rate.',
+        'how_to_read': '1 - denial_recall.',
+        'failure_threshold': 'None.', 'alias_of': None, 'side': 'model',
+    },
+    'calibration_ratio': {
+        'definition': 'mean predicted denial probability divided by the observed denial rate inside the group.',
+        'corresponds_to': 'Group-wise calibration.',
+        'how_to_read': ('1.0 is calibrated. Below 1.0 means the model UNDER-predicts denial risk for '
+                        'the group; above 1.0 means it over-predicts.'),
+        'failure_threshold': 'None defined in regulation; sustained departure from 1.0 is a model defect.',
+        'alias_of': None, 'side': 'model',
+    },
+    'treatment_equality_fp_over_fn': {
+        'definition': 'false denial flags divided by missed denials inside the group.',
+        'corresponds_to': 'Treatment equality (Berk et al. 2018).',
+        'how_to_read': 'Compare across groups: differing ratios mean the model distributes its two error types differently by group.',
+        'failure_threshold': 'None.', 'alias_of': None, 'side': 'model',
+    },
+    'roc_auc': {
+        'definition': 'per-group ROC-AUC of the denial score.',
+        'corresponds_to': 'Group-wise ranking quality; the input to auc_gap.',
+        'how_to_read': '0.5 is random. Lower in one group means the score is less informative there.',
+        'failure_threshold': 'None.', 'alias_of': None, 'side': 'model',
+    },
+    'mean_denial_score': {
+        'definition': 'mean predicted denial probability inside the group.',
+        'corresponds_to': 'Threshold-free selection pressure; the input to mean_score_gap.',
+        'how_to_read': 'Read against actual_denial_rate to see calibration.',
+        'failure_threshold': 'None.', 'alias_of': None, 'side': 'model',
+    },
+    'probe_roc_auc': {
+        'definition': "ROC-AUC of a logistic probe predicting group membership from the model's own features.",
+        'corresponds_to': 'Proxy discrimination exposure; see proxy_probe().',
+        'how_to_read': ('0.5 means the features carry no information about the attribute. Well above '
+                        '0.5 means excluding demographics does not make the model demographics-blind.'),
+        'failure_threshold': 'No legal threshold; we flag >= 0.65 as recoverable.',
+        'alias_of': None, 'side': 'model',
+    },
+}
+
+# Canonical name -> legacy key it duplicates, for downstream consumers that
+# still read the research names.
+ALIASES = {name: entry['alias_of'] for name, entry in FAIRNESS_METRIC_GLOSSARY.items()
+           if entry.get('alias_of')}
+
 LIMITATIONS = (
     'Unadjusted descriptive statistics on a sampled public cohort. Differences here are not '
     'evidence of discrimination: they do not control for credit characteristics unavailable in '
@@ -103,7 +353,13 @@ def _reference(rows):
 
 
 def _comparisons(rows, reference, counts):
-    """Gap and ratio measures for every eligible group against the reference."""
+    """Gap and ratio measures for every eligible group against the reference.
+
+    Keys are the names a fair-lending reviewer searches for (`disparate_impact_ratio`,
+    `approval_rate_gap`, `true_positive_rate_gap`); the original research names are
+    emitted as aliases so existing consumers of this report keep working. See
+    FAIRNESS_METRIC_GLOSSARY for the definition and reading of every key.
+    """
     out = []
     for row in rows:
         if row['group'] == reference['group']:
@@ -112,30 +368,42 @@ def _comparisons(rows, reference, counts):
             continue
         ratio = (row['predicted_approval_rate'] / reference['predicted_approval_rate']
                  if reference['predicted_approval_rate'] else None)
+        historical_ratio = (row['actual_approval_rate'] / reference['actual_approval_rate']
+                            if reference['actual_approval_rate'] else None)
         tpr_gap = _difference(row['denial_recall'], reference['denial_recall'])
         fpr_gap = _difference(row['false_positive_rate'], reference['false_positive_rate'])
-        out.append({
+        comparison = {
             'group': row['group'],
             'n': row['n'],
-            'adverse_impact_ratio': ratio,
-            'four_fifths_flag': bool(ratio is not None and ratio < 0.8),
-            'statistical_parity_difference': _difference(row['predicted_denial_rate'],
-                                                         reference['predicted_denial_rate']),
-            'historical_denial_rate_difference': _difference(row['actual_denial_rate'],
-                                                             reference['actual_denial_rate']),
-            'equal_opportunity_difference': tpr_gap,
-            'false_positive_rate_difference': fpr_gap,
+            # --- model side, named as the regulator names them ---------------
+            'disparate_impact_ratio': ratio,
+            'four_fifths_flag': bool(ratio is not None and ratio < FOUR_FIFTHS),
+            'approval_rate_gap': _difference(row['predicted_approval_rate'],
+                                             reference['predicted_approval_rate']),
+            'denial_rate_gap': _difference(row['predicted_denial_rate'],
+                                           reference['predicted_denial_rate']),
+            'true_positive_rate_gap': tpr_gap,
+            'false_positive_rate_gap': fpr_gap,
             'equalised_odds_max_difference': (max(abs(tpr_gap), abs(fpr_gap))
                                               if tpr_gap is not None and fpr_gap is not None else None),
-            'predictive_parity_difference': _difference(row['denial_precision'], reference['denial_precision']),
-            'calibration_ratio_difference': _difference(row['calibration_ratio'], reference['calibration_ratio']),
-            'roc_auc_difference': _difference(row['roc_auc'], reference['roc_auc']),
-            'mean_score_difference': _difference(row['mean_denial_score'], reference['mean_denial_score']),
+            'precision_gap': _difference(row['denial_precision'], reference['denial_precision']),
+            'calibration_ratio_gap': _difference(row['calibration_ratio'], reference['calibration_ratio']),
+            'auc_gap': _difference(row['roc_auc'], reference['roc_auc']),
+            'mean_score_gap': _difference(row['mean_denial_score'], reference['mean_denial_score']),
+            # --- data side: the same screens applied to the historical record -
+            'historical_disparate_impact_ratio': historical_ratio,
+            'historical_approval_rate_gap': _difference(row['actual_approval_rate'],
+                                                        reference['actual_approval_rate']),
+            'historical_denial_rate_gap': _difference(row['actual_denial_rate'],
+                                                      reference['actual_denial_rate']),
             'predicted_denial_rate_p_value': _two_proportion_p(
                 counts[row['group']]['predicted_denials'], row['n'],
                 counts[reference['group']]['predicted_denials'], reference['n']),
-        })
-    return sorted(out, key=lambda r: (r['adverse_impact_ratio'] is None, r['adverse_impact_ratio']))
+        }
+        for canonical, legacy in ALIASES.items():
+            comparison[legacy] = comparison[canonical]
+        out.append(comparison)
+    return sorted(out, key=lambda r: (r['disparate_impact_ratio'] is None, r['disparate_impact_ratio']))
 
 
 def _difference(a, b):
@@ -173,11 +441,15 @@ def _axis_report(labels, y_true, score, threshold, axis_name, min_group, bootstr
     report['comparisons'] = comparisons
     eligible = [r for r in rows if not r['small_group'] and not r['demographic_unavailable']]
     report['worst_case'] = {
-        'min_adverse_impact_ratio': min((c['adverse_impact_ratio'] for c in comparisons
-                                         if c['adverse_impact_ratio'] is not None), default=None),
+        'min_disparate_impact_ratio': min((c['disparate_impact_ratio'] for c in comparisons
+                                           if c['disparate_impact_ratio'] is not None), default=None),
+        'min_historical_disparate_impact_ratio': min((c['historical_disparate_impact_ratio'] for c in comparisons
+                                                      if c['historical_disparate_impact_ratio'] is not None), default=None),
         'groups_failing_four_fifths': [c['group'] for c in comparisons if c['four_fifths_flag']],
-        'max_equal_opportunity_gap': max((abs(c['equal_opportunity_difference']) for c in comparisons
-                                          if c['equal_opportunity_difference'] is not None), default=None),
+        'max_approval_rate_gap': max((abs(c['approval_rate_gap']) for c in comparisons
+                                      if c['approval_rate_gap'] is not None), default=None),
+        'max_true_positive_rate_gap': max((abs(c['true_positive_rate_gap']) for c in comparisons
+                                           if c['true_positive_rate_gap'] is not None), default=None),
         'max_equalised_odds_gap': max((c['equalised_odds_max_difference'] for c in comparisons
                                        if c['equalised_odds_max_difference'] is not None), default=None),
         'predicted_denial_rate_spread': (max(r['predicted_denial_rate'] for r in eligible)
@@ -186,6 +458,9 @@ def _axis_report(labels, y_true, score, threshold, axis_name, min_group, bootstr
                                           - min(r['actual_denial_rate'] for r in eligible)) if len(eligible) > 1 else None,
         'eligible_groups': len(eligible),
     }
+    # Legacy aliases on the worst-case block, same contract as the comparisons.
+    report['worst_case']['min_adverse_impact_ratio'] = report['worst_case']['min_disparate_impact_ratio']
+    report['worst_case']['max_equal_opportunity_gap'] = report['worst_case']['max_true_positive_rate_gap']
     if bootstrap:
         report['adverse_impact_ratio_ci95'] = _bootstrap_air(labels, score, threshold,
                                                              reference['group'], comparisons, seed)
@@ -299,6 +574,9 @@ def build_report(frame, score, threshold, X_train=None, protected_train=None, X_
         'intersections': intersections,
         'intersection_support_threshold': MIN_INTERSECTION,
         'limitations': LIMITATIONS,
+        'four_fifths_threshold': FOUR_FIFTHS,
+        'metric_glossary': FAIRNESS_METRIC_GLOSSARY,
+        'metric_aliases': ALIASES,
         'measure_definitions': {
             'adverse_impact_ratio': 'predicted approval rate of the group / predicted approval rate of the reference group; below 0.8 trips the four-fifths rule',
             'statistical_parity_difference': 'predicted denial rate of the group minus the reference group',
@@ -334,10 +612,22 @@ def summary_table(report):
             rows.append({'scope': scope, 'key': key, 'axis': entry['axis'],
                          'reference_group': entry['reference_group'],
                          'eligible_groups': worst['eligible_groups'],
-                         'min_adverse_impact_ratio': worst['min_adverse_impact_ratio'],
+                         'min_disparate_impact_ratio': worst['min_disparate_impact_ratio'],
+                         'four_fifths_threshold': FOUR_FIFTHS,
                          'groups_failing_four_fifths': ', '.join(worst['groups_failing_four_fifths']) or None,
-                         'max_equal_opportunity_gap': worst['max_equal_opportunity_gap'],
+                         'max_approval_rate_gap': worst['max_approval_rate_gap'],
+                         'max_true_positive_rate_gap': worst['max_true_positive_rate_gap'],
                          'max_equalised_odds_gap': worst['max_equalised_odds_gap'],
+                         'min_historical_disparate_impact_ratio': worst['min_historical_disparate_impact_ratio'],
                          'predicted_denial_rate_spread': worst['predicted_denial_rate_spread'],
-                         'historical_denial_rate_spread': worst['historical_denial_rate_spread']})
+                         'historical_denial_rate_spread': worst['historical_denial_rate_spread'],
+                         # legacy column names, kept so existing readers of
+                         # reports/fairness_summary.csv do not break
+                         'min_adverse_impact_ratio': worst['min_adverse_impact_ratio'],
+                         'max_equal_opportunity_gap': worst['max_equal_opportunity_gap']})
     return pd.DataFrame(rows)
+
+
+def glossary_frame():
+    """FAIRNESS_METRIC_GLOSSARY as a table, for publishing next to the report."""
+    return pd.DataFrame([{'metric': name, **entry} for name, entry in FAIRNESS_METRIC_GLOSSARY.items()])

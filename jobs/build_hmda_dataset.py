@@ -52,13 +52,23 @@ so no future year informs a model evaluated on an earlier one.
 
 
 def copy_raw(source, destination, years=YEARS):
+    """Mirror the raw cohort into the Dataset, hashing what lands there.
+
+    Re-running against a Dataset that is already its own source is the normal
+    case (refresh `clean/` from `raw/`), so an identical source and destination
+    is a no-op rather than an error.
+    """
     destination.mkdir(parents=True, exist_ok=True)
     copied = {}
     for year in years:
         name = f'hmda_{year}.parquet'
-        target = destination / name
-        shutil.copyfile(source / name, target)
-        copied[name] = {'sha256': sha256(target), 'bytes': target.stat().st_size}
+        origin, target = (source / name).resolve(), (destination / name).resolve()
+        if origin == target:
+            copied[name] = {'sha256': sha256(target), 'bytes': target.stat().st_size,
+                            'action': 'already in place'}
+            continue
+        shutil.copyfile(origin, target)
+        copied[name] = {'sha256': sha256(target), 'bytes': target.stat().st_size, 'action': 'copied'}
     return copied
 
 
