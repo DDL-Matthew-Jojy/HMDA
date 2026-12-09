@@ -366,11 +366,10 @@ def execute(args):
                     mlflow.log_artifact(str(path), artifact_path='reports')
 
             if args.register:
-                from mlflow.models.signature import infer_signature
-                from pipeline.serving import HMDADenialScorer, scoring_example
+                from pipeline.serving import HMDADenialScorer, scoring_example, scoring_signature
                 example = scoring_example()
                 scorer = HMDADenialScorer(pipeline_object, challenger_threshold, model_card)
-                signature = infer_signature(example, scorer.predict(None, example))
+                signature = scoring_signature(scorer.predict(None, example))
                 info, version = register_lightgbm(
                     mlflow, pipeline_object, example, signature, args.registered_model_name,
                     threshold=challenger_threshold, metadata=model_card,

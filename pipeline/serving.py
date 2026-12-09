@@ -39,7 +39,10 @@ class HMDADenialScorer(mlflow.pyfunc.PythonModel):
         if extra:
             raise ValueError(f'Unsupported input fields {sorted(extra)}; accepted: {SCORING_FIELDS}')
 
-        records = frame.where(pd.notna(frame), None).to_dict(orient='records')
+        for column in SCORING_FIELDS:
+            if column not in frame.columns:
+                frame[column] = None
+        records = frame[SCORING_FIELDS].where(pd.notna(frame[SCORING_FIELDS]), None).to_dict(orient='records')
         features, _ = clean_records(records)
         probability = self.pipeline_object.predict_proba(features)[:, 1].astype(float)
 
@@ -71,10 +74,27 @@ class HMDADenialScorer(mlflow.pyfunc.PythonModel):
         return rows
 
 
-def scoring_example(holdout_frame=None):
-    """A representative raw request, used as the MLflow input example/signature."""
+def scoring_example():
+    """A representative raw request, logged with the model to document the shape."""
     from pipeline.cleaning import SCORING_FIELDS
     example = {'loan_amount': 355000.0, 'income': 95.0, 'combined_loan_to_value_ratio': 96.5,
                'property_value': 370000.0, 'loan_term': 360.0, 'debt_to_income_ratio': '43',
                'loan_type': '1', 'total_units': '1', 'state_code': 'GA'}
     return pd.DataFrame([{k: example[k] for k in SCORING_FIELDS}])
+
+
+def scoring_signature(output_example):
+    """Output-only signature: the model validates its own inputs.
+
+    MLflow's input enforcement is the wrong gate here. It refuses a JSON integer
+    where the example happened to be a float ("cannot safely convert int64 to
+    float64") and refuses nulls for fields that are legitimately absent - HMDA
+    reporters omit LTV, term and property value routinely. It also cannot express
+    the rule that actually matters: `denial_reason_1` and `derived_race` must be
+    *rejected*, not coerced. `clean_records` enforces all of that with messages a
+    caller can act on, so the signature carries the output contract and the input
+    example documents the shape without policing it.
+    """
+    from mlflow.models import ModelSignature
+    from mlflow.types.utils import _infer_schema
+    return ModelSignature(inputs=None, outputs=_infer_schema(output_example))

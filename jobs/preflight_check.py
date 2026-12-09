@@ -144,8 +144,55 @@ def check_drift(parts, inject):
             'tolerance': DRIFT_TOLERANCE}
 
 
+def check_serving(parts, inject):
+    """Can the thing we are about to train actually be registered and served?
+
+    Job #12 died on `MlflowException: 'python_model' must be a PythonModel
+    instance` - at the registration call, ten minutes into a training run, after
+    the tuning study had already been paid for. The contract between the scorer
+    and MLflow is checkable in milliseconds against a two-tree stand-in, so it
+    belongs here rather than at the end of the expensive work.
+    """
+    import mlflow.pyfunc
+
+    from pipeline.models import LightGBMModel
+    from pipeline.serving import HMDADenialScorer, scoring_example, scoring_signature
+
+    try:
+        sample = parts['validation'].head(2000)
+        stand_in = LightGBMModel(params={'n_estimators': 2, 'num_leaves': 3}).fit(
+            feature_frame(sample), sample[TARGET].to_numpy())
+        scorer = HMDADenialScorer(stand_in.to_sklearn_pipeline(), 0.5, {})
+        if inject:
+            scorer = object()                     # exactly the Job #12 shape
+        if not isinstance(scorer, mlflow.pyfunc.PythonModel):
+            raise TypeError(f'{type(scorer).__name__} is not an mlflow.pyfunc.PythonModel; '
+                            'mlflow.pyfunc.log_model would reject it')
+        example = scoring_example()
+        predicted = scorer.predict(None, example)
+        missing = {'denial_probability', 'approval_probability', 'flagged_as_denial_risk',
+                   'threshold'} - set(predicted.columns)
+        if missing:
+            raise ValueError(f'scorer output is missing required columns: {sorted(missing)}')
+        scoring_signature(predicted)
+    except CheckFailed:
+        raise
+    except Exception as error:
+        raise CheckFailed(
+            'serving',
+            f'{type(error).__name__}: {error}',
+            'The scorer cannot be logged as an MLflow pyfunc, so training would run to '
+            'completion and then fail at registration. Confirm HMDADenialScorer still '
+            'subclasses mlflow.pyfunc.PythonModel, that predict() returns the documented '
+            'columns, and that pipeline/ is importable in this environment.') from error
+    return {'scorer': 'pipeline.serving.HMDADenialScorer',
+            'output_columns': list(predicted.columns),
+            'stand_in_trees': 2}
+
+
 CHECKS = [('schema', check_schema), ('leakage', check_leakage),
-          ('class_balance', check_class_balance), ('drift', check_drift)]
+          ('class_balance', check_class_balance), ('drift', check_drift),
+          ('serving', check_serving)]
 
 
 def execute(args):
@@ -226,7 +273,8 @@ def _wrap(text, width=72):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--mode', choices=['all', 'schema', 'leakage', 'class_balance', 'drift'], default='all',
+    p.add_argument('--mode', choices=['all', 'schema', 'leakage', 'class_balance', 'drift', 'serving'],
+                   default='all',
                    help='all = run the gate honestly; any other value injects that fault to force a failure')
     p.add_argument('--data-dir', default=None)
     return p
