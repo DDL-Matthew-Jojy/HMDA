@@ -82,7 +82,10 @@ def fit_baseline(X_train, y_train, X_validation, y_validation, seed=SEED,
                                              n_trials=trials, timeout=timeout, seed=seed,
                                              search_subsample=search_subsample)
     report['criterion'] = 'validation AUC-PR'
-    report['selected_family'] = spec.name if hasattr(spec, 'name') else str(spec)
+    report['selected_spec'] = spec
+    report['selected_family'] = (getattr(spec, 'name', None)
+                                 or (spec.get('family') if isinstance(spec, dict) else None)
+                                 or str(spec))
     return model, report
 
 
