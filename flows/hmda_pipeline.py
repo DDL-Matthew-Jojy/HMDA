@@ -61,23 +61,61 @@ def _dataset_mounts():
     specific is hard-coded; `HMDA_DATASET_ID` short-circuits the lookup for an
     offline registration.
     """
+    import requests
+    host = os.environ.get('DOMINO_API_HOST', os.environ.get('DOMINO_URL', '')).rstrip('/')
+    auth = {'X-Domino-Api-Key': os.environ['DOMINO_USER_API_KEY']}
+    project = os.environ['DOMINO_PROJECT_ID']
+
     dataset_id = os.getenv('HMDA_DATASET_ID')
+    snapshot_ids = None
     if not dataset_id:
-        import requests
-        host = os.environ.get('DOMINO_API_HOST', os.environ.get('DOMINO_URL', '')).rstrip('/')
-        project = os.environ['DOMINO_PROJECT_ID']
         response = requests.get(f'{host}/v4/datasetrw/datasets-v2',
-                                params={'projectIdsToInclude': project},
-                                headers={'X-Domino-Api-Key': os.environ['DOMINO_USER_API_KEY']},
-                                timeout=60)
+                                params={'projectIdsToInclude': project}, headers=auth, timeout=60)
         response.raise_for_status()
         matches = [d['datasetRwDto'] for d in response.json()
                    if d['datasetRwDto']['name'] == HMDA_DATASET]
         if not matches:
             raise RuntimeError(f'Dataset {HMDA_DATASET!r} not found in project {project}; '
                                'set HMDA_DATASET_NAME or HMDA_DATASET_ID before registering.')
-        dataset_id = matches[0]['id']
-    return [DatasetSnapshot(Id=dataset_id, Version=int(os.getenv('HMDA_DATASET_VERSION', '0')))]
+        dataset_id, snapshot_ids = matches[0]['id'], matches[0].get('snapshotIds') or []
+
+    version = os.getenv('HMDA_DATASET_VERSION')
+    if version is None:
+        version = _latest_readonly_version(host, auth, dataset_id, snapshot_ids)
+    return [DatasetSnapshot(Id=dataset_id, Version=int(version))]
+
+
+def _latest_readonly_version(host, auth, dataset_id, snapshot_ids):
+    """Highest Active read-only snapshot. Version 0 is deliberately excluded.
+
+    Version 0 is the mutable read-write snapshot, and Domino rejects it for a
+    Flow node outright - "Dataset snapshot version must be greater than 0". That
+    is the right rule: a Flow execution is supposed to be reproducible, so it
+    pins to immutable bytes. Publishing a new Dataset version stays a separate,
+    deliberate act (jobs/build_hmda_dataset.py as a standalone Job), which is why
+    the build node inside this Flow writes to the run's artifacts instead.
+    """
+    import requests
+    if snapshot_ids is None:
+        response = requests.get(f'{host}/v4/datasetrw/datasets/{dataset_id}', headers=auth, timeout=60)
+        response.raise_for_status()
+        snapshot_ids = response.json().get('snapshotIds') or []
+    versions = []
+    for snapshot_id in snapshot_ids:
+        response = requests.get(f'{host}/v4/datasetrw/snapshot/{snapshot_id}', headers=auth, timeout=60)
+        if not response.ok:
+            continue
+        payload = response.json()
+        snapshot = payload.get('snapshot', payload)
+        if snapshot.get('lifecycleStatus') == 'Active' and not snapshot.get('isReadWrite') \
+                and int(snapshot.get('version', 0)) > 0:
+            versions.append(int(snapshot['version']))
+    if not versions:
+        raise RuntimeError(
+            f'Dataset {HMDA_DATASET!r} has no Active read-only snapshot. Create one in '
+            'Data -> Datasets -> Create Snapshot (or POST /v4/datasetrw/snapshot) before '
+            'registering the Flow; a Flow node cannot mount the read-write snapshot.')
+    return max(versions)
 
 
 DATASET_MOUNTS = _dataset_mounts()
@@ -132,7 +170,10 @@ promotion_gate_task = stage_task(
 def hmda_denial_pipeline(
     preflight_mode: str = 'all',
     data_dir: str = '',
-    dataset_dir: str = '',
+    # The Dataset mounts read-only here (see `_latest_readonly_version`), so the
+    # build node writes the cleaned splits into the run's own artifacts. The Flow
+    # consumes a versioned Dataset; it does not publish one.
+    dataset_dir: str = '/mnt/artifacts/hmda-flow-dataset',
     archive: str = '',
     trials: int = 40,
     tuning_timeout: int = 1800,
