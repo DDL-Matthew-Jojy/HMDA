@@ -27,13 +27,28 @@ def tracking_uri():
     return uri
 
 
+# A liveness probe has to use a route the server actually serves. On this
+# deployment `experiments/search` and `registered-models/search` both answer 502
+# while every other tracking and registry route is healthy, and MLflow's retry
+# backoff turns that into a slow failure minutes into a Job. `get-by-name` for a
+# name that cannot exist answers 404 - a real answer from a working service -
+# so it is the cheaper and more reliable check.
+PROBE_EXPERIMENT = '__hmda_liveness_probe__'
+
+
 def client():
     import mlflow
     from mlflow import MlflowClient
     uri = tracking_uri()
     mlflow.set_tracking_uri(uri)
     handle = MlflowClient(tracking_uri=uri)
-    handle.search_experiments(max_results=1)   # fail fast if the proxy is not up
+    try:
+        handle.get_experiment_by_name(PROBE_EXPERIMENT)
+    except Exception as error:
+        raise RuntimeError(
+            f'Domino managed MLflow at {uri} did not answer a get-by-name probe: '
+            f'{type(error).__name__}: {error}. Check the tracking proxy before retrying; '
+            'this run will not fall back to a local store.') from error
     return mlflow, handle, uri
 
 
