@@ -52,7 +52,7 @@ Flow nodes execute against the **remote** repository state, not your working
 copy. Commit and push first, or the nodes run older code.
 
 ```bash
-# 1. push (this project's Git credential is read-only, so see the caveat below)
+# 1. push the branch the Flow should run (now possible; see the resolved note below)
 git add -A && git commit -m "..." && git push
 
 # 2. run the honest pipeline
@@ -196,6 +196,13 @@ before anyone relies on both.**
 credential cannot push. `use_latest=True` resolves `branches/main` at commit
 `29b9e7e`, which predates the v2 pipeline — so a Flow launched today would run
 the *old* code. Three options, in order of preference:
+
+> **RESOLVED — 10 Dec 2026.** The credential now has `Contents: Read and write`.
+> Branch `hmda-v2-pipeline` is pushed at `ea70313d`, and Domino Jobs #20 and #21 ran
+> from that pinned commit. `use_latest=True` against this branch now resolves the v2
+> pipeline rather than the pre-v2 `main`, so a Flow run executes the intended code.
+> The Dataset `code/` bridge remains available but is no longer required.
+
 
 1. push `hmda-v2-pipeline` and set the project's default branch, then relaunch;
 2. pin `MainRepoGitRef` on each `DominoJobConfig` to the branch once it is

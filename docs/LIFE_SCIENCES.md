@@ -150,6 +150,17 @@ above does, is most of the work.
 
 ### The read-only Git credential is a real validation gap
 
+> **RESOLVED — 10 Dec 2026.** `Contents: Read and write` was granted on the project's
+> GitHub credential. Branch `hmda-v2-pipeline` is pushed at `ea70313d`. Domino Job
+> **#20** (preflight) and Job **#21** (full training run) executed from that pinned
+> commit, not from the Dataset bridge, and registered model version **6** now carries
+> `mlflow.source.git.commit = ea70313d` matching its own `run.json` `git.commit_sha`
+> on a clean tree — where version 4 carried `29b9e7e7…` against a `null` commit_sha.
+> Governance bundle `5b152599` attached all 8 evidence items with none skipped.
+> The finding is retained here because the audit trail should show what was wrong and
+> when it was closed, not just the current state.
+
+
 Validation rests on configuration management: the system that was validated must
 be uniquely identified, and you must be able to show that the system that ran is
 that system.

@@ -186,6 +186,8 @@ proven to be what executed. `docs/SECURITY.md` has the detail and
 `docs/LIFE_SCIENCES.md` explains why this is the single largest obstacle to using
 this pattern in a validated environment.
 
+> **RESOLVED — 10 Dec 2026.** The credential now has `Contents: Read and write`. Jobs #20 and #21 ran from branch `hmda-v2-pipeline` at commit `ea70313d`, so the dotted edge below is no longer the live path — it is retained to show what the unpinned-source weakness looked like.
+
 ---
 
 ## 5. What is not in these diagrams

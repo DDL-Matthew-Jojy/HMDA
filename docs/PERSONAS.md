@@ -226,6 +226,17 @@ per-hop detail.
 unpushed Git code, so the Jobs here load their source from a bridge copy of the
 repo inside the Dataset (`code/`, written by `scripts/domino_ops.py push-code`).
 
+> **RESOLVED — 10 Dec 2026.** `Contents: Read and write` was granted on the project's
+> GitHub credential. Branch `hmda-v2-pipeline` is pushed at `ea70313d`. Domino Job
+> **#20** (preflight) and Job **#21** (full training run) executed from that pinned
+> commit, not from the Dataset bridge, and registered model version **6** now carries
+> `mlflow.source.git.commit = ea70313d` matching its own `run.json` `git.commit_sha`
+> on a clean tree — where version 4 carried `29b9e7e7…` against a `null` commit_sha.
+> Governance bundle `5b152599` attached all 8 evidence items with none skipped.
+> The finding is retained here because the audit trail should show what was wrong and
+> when it was closed, not just the current state.
+
+
 The chain above therefore has a weak link: the recorded Git SHA describes a local
 commit, while the bytes that actually executed came from a Dataset path that is
 mutable by anyone with read-write access to the Dataset. **The executing code is

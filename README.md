@@ -74,6 +74,16 @@ work that the metrics table alone would have hidden:
 The promotion gate refuses to release the current version on the calibration
 finding. That is the gate working, not a bug.
 
+### Provenance
+
+Jobs run from a pinned Git commit. Registered version 6 carries
+`mlflow.source.git.commit = ea70313d` matching its own `run.json` on a clean tree,
+and governance bundle `5b152599` holds its evidence under the Model Risk
+Management policy. Versions 1-5 predate that: they were produced while the
+project's Git credential was read-only, so their commit tag names a commit that
+is **not** the code that ran. Do not read provenance off those versions - see
+[SECURITY.md](docs/SECURITY.md#51-provenance).
+
 Everything below documents the v1 dashboard, its saved models and its API
 contracts, which v2 leaves untouched.
 

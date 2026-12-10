@@ -231,6 +231,17 @@ bundle.
 
 ### 5.1 Jobs are not pinned to a Git commit — a real provenance weakness
 
+> **RESOLVED — 10 Dec 2026.** `Contents: Read and write` was granted on the project's
+> GitHub credential. Branch `hmda-v2-pipeline` is pushed at `ea70313d`. Domino Job
+> **#20** (preflight) and Job **#21** (full training run) executed from that pinned
+> commit, not from the Dataset bridge, and registered model version **6** now carries
+> `mlflow.source.git.commit = ea70313d` matching its own `run.json` `git.commit_sha`
+> on a clean tree — where version 4 carried `29b9e7e7…` against a `null` commit_sha.
+> Governance bundle `5b152599` attached all 8 evidence items with none skipped.
+> The finding is retained here because the audit trail should show what was wrong and
+> when it was closed, not just the current state.
+
+
 The Git credential provisioned to this workspace is **read-only**. Local commits
 cannot be pushed (`git ls-remote` shows the remote still at `29b9e7e`, while
 `5d16217` and `a8424f4` exist only locally). Domino Jobs in a Git-based project
