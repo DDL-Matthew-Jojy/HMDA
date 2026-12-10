@@ -195,6 +195,14 @@ before anyone relies on both.**
 * A failing stage writes **no** `o0`, so Flyte cannot propagate a partial result.
 * Stage failures print the same banner style as the Jobs — what failed, how to
   fix it, where the report is, and a pointer to `docs/FAILED_JOBS.md`.
+* Every stage runs through `_stage.run_stage()`, which guarantees the node ends
+  in **either** an `o0` **or** a banner. An exception raised in the adapter
+  after the wrapped command returned 0 gets the banner plus its traceback
+  instead of a bare interpreter exit; so does a stage that returns without
+  writing `o0` at all. Both used to end a node with no legible reason.
+* Banners go to **stdout**, not stderr. Domino's job-log API serves `setup` and
+  `stdout` only, and a node that fails its output contract never commits
+  `results/stderr.txt` — so a banner on stderr cannot be read back afterwards.
 * Child-process stderr is merged into stdout so the preflight banner appears in
   the node's log in the right order relative to the `PASS` lines.
 * Per-node timeouts: 30 min (preflight), 60 min (build), 240 min (train),
@@ -241,10 +249,123 @@ which is why `train_model.py` extracts the metrics the gate needs into the flow
 payload rather than passing a path. Anything that must survive the node boundary
 goes into the payload or into the Dataset.
 
+**A `str` output is capped at 1024 bytes.** This is the one that cost the most
+time, so it gets its own section below.
+
 **Hardware.** Only the training node overrides the project default
 (`medium-k8s`, 20 GiB) — the 125k-row cohort plus SHAP needs ~4 GB, and the
 project default tier is small. Explicit `DominoJobConfig` fields survive
 `use_latest=True`; `DatasetSnapshots` is the documented exception.
+
+## When a node succeeds internally but fails its output contract
+
+This is the most confusing failure mode in Domino Flows, because every signal
+you normally trust says the node worked.
+
+### What it looks like
+
+```
+WORKFLOW FAILED
+n0 SUCCEEDED
+n1 SUCCEEDED
+n2 FAILED
+   failed to run the job: Workflow output contract not satisfied:
+   sidecar uploader exited with code 1
+```
+
+and the node's own Domino log ends like a clean success:
+
+```
+HMDA v2 pipeline SUCCEEDED: /mnt/artifacts/hmda-v2/20261210T025550Z-9536f473
+[flow:train] exit code 0
+[flow] wrote /workflow/outputs/o0 (4793 bytes)
+Evaluating cleanup command on EXIT with exit code 0: ...
+Caught termination signal!
+-- killed by pod termination --
+```
+
+Two things in that tail are **not** evidence of a problem, and both mislead:
+`Caught termination signal! -- killed by pod termination` is printed by every
+node, including the ones that succeed, and the trailing wall of
+`Pulling image "...` lines is Kubernetes event noise appended to every log.
+
+### The cause
+
+Each node is a Domino Job; a `flytecopilot` sidecar turns
+`/workflow/outputs/<variable>` into a Flyte literal after the job exits. For a
+**primitive** output (`str`, `int`, `float`, `bool`) that uploader refuses
+anything over 1024 bytes:
+
+```go
+const maxPrimitiveSize = 1024
+...
+if info.Size() > maxPrimitiveSize {
+    return nil, fmt.Errorf("maximum allowed filesize is [%d], but found [%d]", maxPrimitiveSize, info.Size())
+}
+// dominodatalab/flyte, flytecopilot/data/upload.go, handleSimpleType
+```
+
+Nothing warns you. Registration accepts the task, the node runs to completion
+and exits 0, and only then does the sidecar exit 1. The error message quotes
+neither the variable name nor the size, and the uploader's own log is not
+exposed through any API this project can reach.
+
+The training payload is 4,793 bytes against a 1,024-byte ceiling. The two nodes
+that passed did so only by being small — `n0` wrote 527 bytes and `n1` wrote
+881, which is 86% of the way to the same cliff.
+
+### The fix
+
+`o0` is declared as a **`FlyteFile`**, not a `str`, so the uploader takes its
+blob path, which streams the file and has no size limit. The stage adapters did
+not change: with no `PathConfig` annotation, flytecopilot reads and writes blobs
+at the same `/workflow/outputs/<variable>` and `/workflow/inputs/<variable>`
+paths it uses for primitives, so a stage still writes `o0` and reads its
+upstream payload by name. Only the *scalar* inputs (`trials`, `tracking`,
+`min_roc_auc`, …) stay primitives — the ceiling is on the uploader, not the
+downloader, so reading a primitive input is never size constrained.
+
+### How to debug the next one
+
+1. **Get the node's Domino Job id from the Flyte task execution**, not from the
+   Jobs list — the logs link on the task execution names it directly:
+
+   ```python
+   for node_id, node in execution.node_executions.items():
+       for te in (node.task_executions or []):
+           tex = remote.client.get_task_execution(te.id)
+           print(node_id, tex.closure.error and tex.closure.error.message)
+           for log in (tex.closure.logs or []):
+               print('   ', log.name, log.uri)   # -> /jobs/<owner>/<project>/<jobId>/logs
+   ```
+
+2. **Read that job's stdout over the API.** `domino.Domino.runs_stdout()` works,
+   or directly:
+
+   ```python
+   requests.get(f'{host}/v1/projects/{owner}/{project}/run/{job_id}/stdout',
+                headers={'X-Domino-Api-Key': key}).json()   # keys: setup, stdout
+   ```
+
+   The body is HTML; `re.sub(r'<[^>]+>', '\n', ...)` then `html.unescape` makes
+   it readable.
+
+3. **Do not go looking for stderr.** That response has `setup` and `stdout` and
+   nothing else. `results/stderr.txt` only exists for a job that reached the
+   results-commit step, and a job that failed its output contract never does —
+   `GET /v4/jobs/<id>/results?projectId=...` returns `null` for it. This is why
+   `_stage.die()` prints its banner to **stdout**: a banner on stderr would be
+   unrecoverable.
+
+4. **Check the payload size line.** Every stage logs
+   `[flow] wrote /workflow/outputs/o0 (N bytes)`, and `write_output()` prints an
+   explicit note when `N` exceeds 1024. If the node wrote `o0` and exited 0, the
+   stage did its job and the problem is in the contract, not the code.
+
+5. **Rule out the cheap explanations with numbers, not intuition.** For the run
+   above: `GET /v4/jobs/<id>` reported `usage.memory` of 928 MB (so not the OOM
+   killer) and a training run directory is ~4 MB against a 20 GiB volume (so not
+   a full disk).
 
 ## Rehearsing a node without Flows
 
@@ -252,8 +373,9 @@ The stage adapters read `FLYTE_INPUTS_LOCAL_DIR` and `FLYTE_OUTPUTS_LOCAL_DIR`,
 so the whole chain can be rehearsed locally before anything is registered:
 
 ```bash
-export FLYTE_INPUTS_LOCAL_DIR=/tmp/rehearsal/in
-export FLYTE_OUTPUTS_LOCAL_DIR=/tmp/rehearsal/out
+# /var/tmp, not /tmp: /tmp shares a 4.9 GB volume with /mnt/code and /mnt/artifacts
+export FLYTE_INPUTS_LOCAL_DIR=/var/tmp/rehearsal/in
+export FLYTE_OUTPUTS_LOCAL_DIR=/var/tmp/rehearsal/out
 mkdir -p "$FLYTE_INPUTS_LOCAL_DIR" "$FLYTE_OUTPUTS_LOCAL_DIR"
 
 printf 'all' > "$FLYTE_INPUTS_LOCAL_DIR/mode"
@@ -282,10 +404,34 @@ All four adapters were rehearsed locally against the real 125,000-row cohort on
 | `promotion_gate.py` on that payload | exit 0; all five checks passed; lowest adverse impact ratio 0.909 on `applicant_age__derived_race` across 7 axes |
 | `promotion_gate.py` on a payload with an injected leak, a zero-crossing interval, recall 0.11 and AIR 0.71 | exit 1; all five checks failed; no `o0` written |
 
-The `@workflow` itself was compiled against this deployment's Flows control
-plane (`pyflyte`-free, by importing the module), which resolved the project's
-job defaults and produced the DAG `n0 → n1 → n2 → n3`. **No Flow has been
-registered or executed remotely**, because that requires pushing the branch.
+The hardening added with the output-contract fix was rehearsed the same way:
+
+| Rehearsal | Result |
+|---|---|
+| `main()` raising after the subprocess returned 0 | exit 1; banner **on stdout** with the traceback; no `o0` |
+| a stage returning without calling `write_output()` | exit 1; banner naming the missing `o0`; no silent exit |
+| `write_output()` with a >1024-byte payload | writes normally and logs the size plus the ceiling note |
+
+### Executed remotely
+
+`extremely-maximum-gnat-9qfr` (10 Dec 2026) ran the full DAG end to end and
+**SUCCEEDED** — `n0 → n1 → n2 → n3` all green, Domino Jobs #36–#39 all
+Succeeded, on `--trials 3 --tuning_timeout 120 --tracking off
+--no_register_model`:
+
+```
+[gate] PASS  leakage_contract: 19 features, none on the blocked or protected lists
+[gate] PASS  challenger_beats_baseline: AUC-PR 0.5243 vs baseline 0.4320 (difference +0.0924);
+             95% paired bootstrap [0.0782, 0.1049] excludes zero
+[gate] PASS  holdout_performance: roc_auc=0.7995, auc_pr=0.5243, denial_recall=0.4277
+[gate] PASS  four_fifths: lowest adverse impact ratio 0.909 on `applicant_age__derived_race`
+[gate] PASS  provenance: artifact sha256 a5d5eb522c42…; no registry version requested
+```
+
+Node `n2` wrote the same 4,793-byte payload that failed the output contract in
+the two preceding executions (`jointly-solid-fly-tz5r`,
+`constantly-eternal-sole-9qtp`); with `o0` typed as a `FlyteFile` the uploader
+accepted it and `n3` consumed it.
 
 ## Files
 

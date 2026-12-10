@@ -26,11 +26,38 @@ Failure semantics
 a four-fifths failure is a true finding, and retrying it would only hide it. The
 one thing worth retrying - a flaky infrastructure error - is also the one thing
 that should be visible, so it is surfaced rather than papered over.
+
+Why the hand-off is a FlyteFile and not a str
+---------------------------------------------
+flytecopilot - the sidecar that turns `/workflow/outputs/<var>` into a Flyte
+literal - caps a *primitive* output at 1024 bytes:
+
+    const maxPrimitiveSize = 1024
+    if info.Size() > maxPrimitiveSize {
+        return nil, fmt.Errorf("maximum allowed filesize is [%d], but found [%d]", ...)
+    }
+                    -- dominodatalab/flyte, flytecopilot/data/upload.go
+
+Nothing in the SDK mentions that ceiling, and nothing checks it at registration
+time. A node whose payload is bigger runs to completion, writes its output and
+exits 0; the sidecar then exits 1 and the execution fails with "Workflow output
+contract not satisfied: sidecar uploader exited with code 1" - a message that
+names neither the variable nor the size. That is exactly what node n2 did: a
+4,793-byte training payload against a 1,024-byte ceiling. n0 (527 bytes) and n1
+(881 bytes) passed only by being small, and n1 had 143 bytes of headroom left.
+
+Declaring the payload as a `FlyteFile` routes it through the uploader's blob
+path instead, which streams the file and has no size limit. The stage adapters
+are unchanged by this: with no `PathConfig`, flytecopilot reads and writes blobs
+at the same `/workflow/{outputs,inputs}/<variable>` paths it uses for
+primitives, so a stage still just writes `o0` and reads its upstream input by
+name.
 """
 import os
 from datetime import timedelta
 
 from flytekit import workflow
+from flytekit.types.file import FlyteFile
 from flytekitplugins.domino.task import (DatasetSnapshot, DominoJobConfig, DominoJobTask,
                                          EnvironmentRevisionSpecification, EnvironmentRevisionType,
                                          GitRef)
@@ -180,7 +207,7 @@ def stage_task(name, script, inputs, *, minutes=60, **overrides):
                                  EnvironmentRevisionId=ENVIRONMENT_REVISION_ID),
                              **overrides)
     return DominoJobTask(name=name, domino_job_config=config,
-                         inputs=inputs, outputs={'o0': str},
+                         inputs=inputs, outputs={'o0': FlyteFile},
                          use_latest=True, retries=0,
                          timeout=timedelta(minutes=minutes))
 
@@ -189,20 +216,24 @@ preflight_task = stage_task(
     'Gate 1: Preflight (a failure here stops the flow)', 'preflight.py',
     inputs={'mode': str, 'data_dir': str}, minutes=30)
 
+# Only the upstream *payloads* are FlyteFile. The scalar inputs stay primitives:
+# the 1024-byte ceiling applies to the uploader, not the downloader, so reading a
+# primitive input is never size constrained, and keeping `trials` an int keeps the
+# launch form and `pyflyte run --trials 3` honest about its type.
 build_dataset_task = stage_task(
     'Stage 2: Build HMDA Dataset (raw + leakage-free splits)', 'build_dataset.py',
-    inputs={'preflight': str, 'dataset_dir': str, 'archive': str},
+    inputs={'preflight': FlyteFile, 'dataset_dir': str, 'archive': str},
     VolumeSizeGiB=20, minutes=60)
 
 train_task = stage_task(
     'Stage 3: Train, tune, explain, audit, register', 'train_model.py',
-    inputs={'dataset': str, 'trials': int, 'tuning_timeout': int, 'sampler': str,
+    inputs={'dataset': FlyteFile, 'trials': int, 'tuning_timeout': int, 'sampler': str,
             'tracking': str, 'register_model': bool},
     HardwareTierId=TRAIN_HARDWARE_TIER, VolumeSizeGiB=20, minutes=240)
 
 promotion_gate_task = stage_task(
     'Gate 4: Promotion check (performance, fairness, provenance)', 'promotion_gate.py',
-    inputs={'training': str, 'min_roc_auc': float, 'min_auc_pr': float,
+    inputs={'training': FlyteFile, 'min_roc_auc': float, 'min_auc_pr': float,
             'min_denial_recall': float, 'min_adverse_impact_ratio': float}, minutes=20)
 
 
@@ -231,8 +262,14 @@ def hmda_denial_pipeline(
     min_auc_pr: float = 0.45,
     min_denial_recall: float = 0.35,
     min_adverse_impact_ratio: float = 0.80,
-) -> str:
+) -> FlyteFile:
     """Run the full v2 pipeline end to end and return the promotion decision.
+
+    The return is the gate's JSON payload as a file, for the same reason every
+    inter-node hand-off is one: a `str` output is capped at 1024 bytes by the
+    sidecar uploader (see the module docstring). The human-readable verdict is
+    in the node's log and in the decision record the gate writes to
+    `/mnt/artifacts/hmda-promotion/`.
 
     `preflight_mode='all'` runs the gate honestly. Any of `leakage`, `schema`,
     `class_balance`, `drift` or `serving` injects that fault, which fails node 1

@@ -198,4 +198,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    _stage.run_stage('promotion_gate', main)

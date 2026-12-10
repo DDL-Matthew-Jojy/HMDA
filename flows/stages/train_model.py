@@ -101,7 +101,7 @@ def main():
     _stage.write_output({
         'stage': 'train', 'status': manifest.get('status', 'unknown'),
         'run_dir': run_dir,
-        'dataset_dir': upstream['dataset_dir'],
+        'dataset_dir': upstream.get('dataset_dir'),
         'holdout': {name: {k: payload.get('holdout', {}).get(k) for k in GATE_METRICS}
                     for name, payload in results.items()},
         'paired_bootstrap': {k: v for k, v in (comparison.get('paired_bootstrap_difference') or {}).items()
@@ -122,4 +122,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    _stage.run_stage('train', main)

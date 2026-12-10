@@ -60,4 +60,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    _stage.run_stage('build_dataset', main)
