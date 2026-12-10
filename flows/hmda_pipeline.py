@@ -32,6 +32,7 @@ from datetime import timedelta
 
 from flytekit import workflow
 from flytekitplugins.domino.task import (DatasetSnapshot, DominoJobConfig, DominoJobTask,
+                                         EnvironmentRevisionSpecification, EnvironmentRevisionType,
                                          GitRef)
 
 STAGES = '/mnt/code/flows/stages'
@@ -120,6 +121,41 @@ def _latest_readonly_version(host, auth, dataset_id, snapshot_ids):
 
 DATASET_MOUNTS = _dataset_mounts()
 
+# The project default environment is the Domino Standard Environment, which does
+# not carry optuna, shap or statsmodels. A standalone Job can prefix its command
+# with `pip install`; a Flow node runs a fixed command and cannot, so node 3
+# failed with `PackageNotFoundError: No package metadata was found for optuna`.
+# Installing at run time would undermine the reproducibility the Flow exists for,
+# so the nodes pin a built environment instead - see requirements-v2.txt.
+HMDA_ENVIRONMENT = os.getenv('HMDA_FLOW_ENVIRONMENT', 'HMDA v2 pipeline')
+
+
+def _environment():
+    """Resolve (environment id, revision id) for the pinned Compute Environment."""
+    environment_id = os.getenv('HMDA_FLOW_ENVIRONMENT_ID')
+    revision_id = os.getenv('HMDA_FLOW_ENVIRONMENT_REVISION_ID')
+    if environment_id and revision_id:
+        return environment_id, revision_id
+
+    import requests
+    host = os.environ.get('DOMINO_API_HOST', os.environ.get('DOMINO_URL', '')).rstrip('/')
+    response = requests.get(f'{host}/v4/environments/self',
+                            headers={'X-Domino-Api-Key': os.environ['DOMINO_USER_API_KEY']},
+                            timeout=60)
+    response.raise_for_status()
+    for environment in response.json():
+        if HMDA_ENVIRONMENT.lower() in (environment.get('name') or '').lower():
+            revision = environment.get('latestRevision') or {}
+            if revision.get('status') == 'Succeeded':
+                return environment['id'], revision['id']
+    raise RuntimeError(
+        f'No successfully built Compute Environment matching {HMDA_ENVIRONMENT!r}. Build one from '
+        'requirements-v2.txt, or set HMDA_FLOW_ENVIRONMENT_ID and '
+        'HMDA_FLOW_ENVIRONMENT_REVISION_ID to pin an existing revision.')
+
+
+ENVIRONMENT_ID, ENVIRONMENT_REVISION_ID = _environment()
+
 # Training holds the cleaned splits, the SHAP sample and the Optuna study in one
 # process, and the project default tier (small-k8s) is 4 GiB. Everything else is
 # cheap, so only this node is given a larger tier.
@@ -138,6 +174,10 @@ def stage_task(name, script, inputs, *, minutes=60, **overrides):
     config = DominoJobConfig(Command=f"bash -c 'PYTHONPATH=/mnt/code python {STAGES}/{script}'",
                              MainRepoGitRef=GitRef(Type='branches', Value=FLOW_GIT_BRANCH),
                              DatasetSnapshots=list(DATASET_MOUNTS),
+                             EnvironmentId=ENVIRONMENT_ID,
+                             EnvironmentRevisionSpec=EnvironmentRevisionSpecification(
+                                 EnvironmentRevisionType=EnvironmentRevisionType.SomeRevision,
+                                 EnvironmentRevisionId=ENVIRONMENT_REVISION_ID),
                              **overrides)
     return DominoJobTask(name=name, domino_job_config=config,
                          inputs=inputs, outputs={'o0': str},
