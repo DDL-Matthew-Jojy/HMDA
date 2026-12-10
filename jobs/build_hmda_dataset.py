@@ -94,6 +94,14 @@ def extract_archive(archive_path, years=YEARS):
     return destination
 
 
+def _is_dataset_mount(path):
+    """True when the path sits under the directory Domino mounts Datasets into."""
+    roots = {Path(os.getenv('DOMINO_DATASETS_DIR', '/mnt/data')).resolve(),
+             Path(DATASET_DIR).resolve().parent}
+    resolved = Path(path).resolve()
+    return any(root == resolved or root in resolved.parents for root in roots)
+
+
 def resolve_source(explicit=None):
     candidates = [Path(explicit)] if explicit else []
     candidates += [STAGING_DIR / 'raw', DATASET_DIR / 'raw', Path('/mnt/data/HMDA_Project')]
@@ -108,11 +116,23 @@ def execute(args):
     source = extract_archive(args.archive) if args.archive else resolve_source(args.source)
     target = Path(args.dataset_dir)
     if not target.exists():
-        raise FileNotFoundError(
-            f'{target} does not exist. Attach the project Dataset to this execution '
-            f'(Domino mounts it at {DATASET_DIR}) or pass --dataset-dir.')
+        # A missing Dataset mount must fail loudly: `mkdir` cannot conjure one,
+        # and silently writing to a local directory that looks like the mount
+        # would produce a run whose output nobody can find. Any other target is
+        # an ordinary output directory the caller chose, so create it. A Flow
+        # node mounts the Dataset read-only - it pins an immutable snapshot -
+        # and writes its cleaned splits into the execution's artifacts instead.
+        if _is_dataset_mount(target):
+            raise FileNotFoundError(
+                f'{target} does not exist. Attach the project Dataset to this execution '
+                f'(Domino mounts it at {DATASET_DIR}) or pass --dataset-dir.')
+        target.mkdir(parents=True, exist_ok=True)
+        print(f'[dataset] created output directory {target}', flush=True)
     if not os.access(target, os.W_OK):
-        raise PermissionError(f'{target} is not writable; attach the Dataset read-write.')
+        raise PermissionError(
+            f'{target} is not writable. ' + ('Attach the Dataset read-write; a read-only '
+            'snapshot cannot be built into, so point --dataset-dir at a writable location.'
+            if _is_dataset_mount(target) else 'Check the permissions on this path.'))
 
     print(f'[dataset] source {source} -> {target}', flush=True)
     manifest = {'built_at': datetime.now(timezone.utc).isoformat(),
