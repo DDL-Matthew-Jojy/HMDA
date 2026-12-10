@@ -55,21 +55,31 @@ copy. Commit and push first, or the nodes run older code.
 # 1. push the branch the Flow should run (now possible; see the resolved note below)
 git add -A && git commit -m "..." && git push
 
-# 2. run the honest pipeline
+# 2. point the nodes at the branch to run (defaults to hmda-v2-pipeline;
+#    without this the Domino default branch `main` is resolved, which predates v2)
+export HMDA_FLOW_BRANCH=hmda-v2-pipeline
+
+# 3. run the honest pipeline
 PYTHONPATH=/mnt/code pyflyte run --remote \
     flows/hmda_pipeline.py hmda_denial_pipeline \
-    --trials 40 --tuning_timeout 1800 --tracking required --register
+    --trials 40 --tuning_timeout 1800 --tracking required --register_model
 
-# 3. demonstrate the gate stopping the DAG: node n0 fails, n1-n3 never schedule
+# 4. demonstrate the gate stopping the DAG: node n0 fails, n1-n3 never schedule
 PYTHONPATH=/mnt/code pyflyte run --remote \
     flows/hmda_pipeline.py hmda_denial_pipeline \
     --preflight_mode leakage
 
-# 4. a fast end-to-end shakeout (minutes, no registry write)
+# 5. a fast end-to-end shakeout (minutes, no registry write)
 PYTHONPATH=/mnt/code pyflyte run --remote \
     flows/hmda_pipeline.py hmda_denial_pipeline \
-    --trials 3 --tuning_timeout 120 --tracking off --register false
+    --trials 3 --tuning_timeout 120 --tracking off --no_register_model
 ```
+
+Two CLI gotchas, both found the hard way. The workflow input is
+`register_model`, not `register`, because `pyflyte run` has its own `--register`
+option and silently swallows a workflow input of the same name. And the boolean
+off-switch is `--no_register_model` with an underscore: click derives it from the
+parameter name, so the hyphenated `--no-register_model` is rejected.
 
 `pyflyte run --remote` registers and launches in one step and prints an
 execution name. Open it in the Flows console, or poll it:

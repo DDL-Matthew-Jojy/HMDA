@@ -27,12 +27,60 @@ a four-fifths failure is a true finding, and retrying it would only hide it. The
 one thing worth retrying - a flaky infrastructure error - is also the one thing
 that should be visible, so it is surfaced rather than papered over.
 """
+import os
 from datetime import timedelta
 
 from flytekit import workflow
-from flytekitplugins.domino.task import DominoJobConfig, DominoJobTask
+from flytekitplugins.domino.task import (DatasetSnapshot, DominoJobConfig, DominoJobTask,
+                                         GitRef)
 
 STAGES = '/mnt/code/flows/stages'
+
+# `use_latest=True` otherwise resolves the project's *default* branch, which is
+# `main` - and main predates the v2 pipeline, so every node would silently run
+# the wrong code. The branch is read at registration time (a DominoJobConfig is
+# built when this module is imported, not per execution), so it is an
+# environment variable rather than a workflow input.
+FLOW_GIT_BRANCH = os.getenv('HMDA_FLOW_BRANCH', 'hmda-v2-pipeline')
+
+# Domino's job-default resolution returns `DatasetSnapshots=[]`, so a node gets
+# no Dataset mount at all and `/mnt/data/<name>` does not exist inside it. The
+# first run of this Flow failed on exactly that: the preflight gate reported
+# `No HMDA parquet cohort found` and listed every path it had looked in. The
+# mount has to be named explicitly, per node.
+HMDA_DATASET = os.getenv('HMDA_DATASET_NAME', 'HMDA-Loan-Analysis')
+
+
+def _dataset_mounts():
+    """Resolve the project Dataset to the (id, version) the resolver demands.
+
+    `DatasetSnapshot(Name=...)` alone is rejected - the API wants a string
+    `datasetId` and a numeric `snapshotVersion`. Version 0 is the read-write
+    snapshot, which is what the Jobs mount and what the dataset-build stage
+    needs to write into. The id is looked up by name so nothing environment-
+    specific is hard-coded; `HMDA_DATASET_ID` short-circuits the lookup for an
+    offline registration.
+    """
+    dataset_id = os.getenv('HMDA_DATASET_ID')
+    if not dataset_id:
+        import requests
+        host = os.environ.get('DOMINO_API_HOST', os.environ.get('DOMINO_URL', '')).rstrip('/')
+        project = os.environ['DOMINO_PROJECT_ID']
+        response = requests.get(f'{host}/v4/datasetrw/datasets-v2',
+                                params={'projectIdsToInclude': project},
+                                headers={'X-Domino-Api-Key': os.environ['DOMINO_USER_API_KEY']},
+                                timeout=60)
+        response.raise_for_status()
+        matches = [d['datasetRwDto'] for d in response.json()
+                   if d['datasetRwDto']['name'] == HMDA_DATASET]
+        if not matches:
+            raise RuntimeError(f'Dataset {HMDA_DATASET!r} not found in project {project}; '
+                               'set HMDA_DATASET_NAME or HMDA_DATASET_ID before registering.')
+        dataset_id = matches[0]['id']
+    return [DatasetSnapshot(Id=dataset_id, Version=int(os.getenv('HMDA_DATASET_VERSION', '0')))]
+
+
+DATASET_MOUNTS = _dataset_mounts()
 
 # Training holds the cleaned splits, the SHAP sample and the Optuna study in one
 # process, and the project default tier (small-k8s) is 4 GiB. Everything else is
@@ -45,11 +93,13 @@ def stage_task(name, script, inputs, *, minutes=60, **overrides):
 
     `use_latest=True` resolves the project's default hardware tier, Compute
     Environment and synced commit at registration time. Note what that means:
-    the Job runs the *remote* repository state, not the working copy. Explicit
-    `DominoJobConfig` fields survive that resolution; `DatasetSnapshots` does
-    not, so Dataset mounts come from the project defaults (flows/README.md).
+    the Job runs the *remote* repository state, not the working copy, so the
+    branch and the Dataset mount are both named explicitly above rather than
+    inherited - the resolver supplies neither.
     """
     config = DominoJobConfig(Command=f"bash -c 'PYTHONPATH=/mnt/code python {STAGES}/{script}'",
+                             MainRepoGitRef=GitRef(Type='branches', Value=FLOW_GIT_BRANCH),
+                             DatasetSnapshots=list(DATASET_MOUNTS),
                              **overrides)
     return DominoJobTask(name=name, domino_job_config=config,
                          inputs=inputs, outputs={'o0': str},
@@ -69,7 +119,7 @@ build_dataset_task = stage_task(
 train_task = stage_task(
     'Stage 3: Train, tune, explain, audit, register', 'train_model.py',
     inputs={'dataset': str, 'trials': int, 'tuning_timeout': int, 'sampler': str,
-            'tracking': str, 'register': bool},
+            'tracking': str, 'register_model': bool},
     HardwareTierId=TRAIN_HARDWARE_TIER, VolumeSizeGiB=20, minutes=240)
 
 promotion_gate_task = stage_task(
@@ -88,7 +138,10 @@ def hmda_denial_pipeline(
     tuning_timeout: int = 1800,
     sampler: str = 'tpe',
     tracking: str = 'required',
-    register: bool = True,
+    # Named `register_model`, not `register`: `pyflyte run` has its own
+    # `--register` option, and a workflow input of the same name is silently
+    # swallowed by the CLI parser.
+    register_model: bool = True,
     # Floors sit below the current holdout run (ROC-AUC 0.7973, AUC-PR 0.5278,
     # denial recall 0.4296) so an ordinary rerun passes, but a materially
     # degraded model does not. They are inputs, not constants, so moving one is
@@ -108,7 +161,7 @@ def hmda_denial_pipeline(
     preflight = preflight_task(mode=preflight_mode, data_dir=data_dir)
     dataset = build_dataset_task(preflight=preflight, dataset_dir=dataset_dir, archive=archive)
     training = train_task(dataset=dataset, trials=trials, tuning_timeout=tuning_timeout,
-                          sampler=sampler, tracking=tracking, register=register)
+                          sampler=sampler, tracking=tracking, register_model=register_model)
     return promotion_gate_task(training=training,
                                min_roc_auc=min_roc_auc, min_auc_pr=min_auc_pr,
                                min_denial_recall=min_denial_recall,

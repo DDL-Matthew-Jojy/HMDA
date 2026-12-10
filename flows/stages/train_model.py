@@ -48,7 +48,7 @@ def main():
     timeout = _stage.read_input('tuning_timeout', int, 1800)
     sampler = _stage.read_input('sampler', default='tpe') or 'tpe'
     tracking = _stage.read_input('tracking', default='required') or 'required'
-    register = _stage.read_input('register', bool, False)
+    register = _stage.read_input('register_model', bool, False)
 
     # pipeline.train rejects this combination too, but failing here keeps a
     # typo from costing a full tuning study before it is noticed.
