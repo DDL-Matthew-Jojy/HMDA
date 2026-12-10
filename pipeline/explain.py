@@ -167,7 +167,10 @@ def logistic_coefficients(model, X, y):
     probability = 1.0 / (1.0 + np.exp(-(augmented @ np.concatenate([[intercept], coefficients]))))
     variance = weights * probability * (1 - probability)
     hessian = augmented.T @ (augmented * variance[:, None])
-    hessian[1:, 1:] += np.eye(len(coefficients)) / max(classifier.C, 1e-12)
+    # Only add the ridge term when a penalty was actually fitted; an unpenalised or
+    # L1 fit would otherwise get standard errors for a model nobody estimated.
+    if getattr(classifier, 'penalty', None) == 'l2':
+        hessian[1:, 1:] += np.eye(len(coefficients)) / max(classifier.C, 1e-12)
     try:
         covariance = np.linalg.inv(hessian)
         standard_error = np.sqrt(np.clip(np.diag(covariance), 0, None))
@@ -210,12 +213,18 @@ def logistic_coefficients(model, X, y):
                            'Numeric terms are standardised, so each coefficient is the effect of a '
                            'one-standard-deviation move; categorical terms are contrasts against the '
                            'reference level listed below.'),
-        'penalty': f'L2, C={classifier.C}', 'class_weight': str(classifier.class_weight),
+        'penalty': (f'{classifier.penalty}, C={classifier.C}' if getattr(classifier, 'penalty', None)
+                    else 'none (unpenalised reference fit)'),
+        'solver': getattr(classifier, 'solver', None),
+        'nonzero_terms': int(np.count_nonzero(coefficients)),
+        'class_weight': str(classifier.class_weight),
         'standardised_numeric_features': MODEL_NUMERIC,
         'reference_levels': reference_levels,
         'n_terms': len(table),
-        'standard_error_caveat': ('Wald intervals from the inverse penalised Hessian; they ignore the '
-                                  'shrinkage induced by the L2 penalty and are indicative only.'),
+        'standard_error_caveat': ('Wald intervals from the inverse Hessian of the fitted objective. '
+                                  'For an L2 fit they ignore the shrinkage the penalty induces; for an '
+                                  'L1 fit the sampling distribution at an exact zero is not normal at '
+                                  'all. Indicative for ranking reliability, not formal inference.'),
         'terms': table.drop(columns='abs_coefficient').to_dict(orient='records'),
     }
 

@@ -25,10 +25,54 @@ python scripts/domino_ops.py status                       # jobs, registered mod
 | **Audited across** | race, ethnicity, sex and age, plus race x sex / race x ethnicity / age x race intersections — adverse impact ratio with four-fifths flags and bootstrap intervals, statistical parity, equal opportunity, equalised odds, predictive parity, treatment equality, per-group AUC and calibration, and a **proxy probe** measuring how much of each protected attribute the model's own features recover |
 | **Domino surfaces** | Dataset (`raw/` + `clean/`), Jobs (training + preflight gate + failure demo), Experiments (nested MLflow runs), Registered Model `hmda-denial-lightgbm`, Model API `model.py:predict` |
 
-Full write-up: [docs/V2_PIPELINE.md](docs/V2_PIPELINE.md). Failed-Job runbook:
-[docs/FAILED_JOBS.md](docs/FAILED_JOBS.md). The Model API scores historical
-research records for monitoring; it is not an underwriting service and must not
-decide a real application.
+### Documentation
+
+Start with the doc for your question, not the top of this file.
+
+| Doc | Answers |
+|---|---|
+| [V2_PIPELINE.md](docs/V2_PIPELINE.md) | How the pipeline works end to end |
+| [METRICS.md](docs/METRICS.md) | What each metric means in lender terms, why ROC-AUC is not accuracy, how the threshold was picked |
+| [FAIR_LENDING.md](docs/FAIR_LENDING.md) | ECOA / Regulation B, the named fairness metrics, disparate treatment vs impact, proxy discrimination |
+| [GOVERNANCE.md](docs/GOVERNANCE.md) | The promotion gate, SR 11-7 and NIST AI RMF mapping, evidence inventory, re-approval triggers |
+| [SECURITY.md](docs/SECURITY.md) | What leaves the perimeter, who can access what, the audit chain, residual risks |
+| [PERSONAS.md](docs/PERSONAS.md) | Who this is for — business, DS/MLE, risk & compliance, IT security — and the decision-support boundary |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | System, data-lineage and governance diagrams |
+| [SCALE.md](docs/SCALE.md) | What changes at 20M rows a year: partitioned Parquet, Spark, Ray, Databricks |
+| [FAILED_JOBS.md](docs/FAILED_JOBS.md) | What a failed Domino Job looks like and how to debug it, with real run evidence |
+| [AGENT_TESTS.md](docs/AGENT_TESTS.md) | How the analyst agent is tested and how hallucination is prevented by construction |
+| [LIFE_SCIENCES.md](docs/LIFE_SCIENCES.md) | Transferring the pattern to a regulated life-sciences setting; 21 CFR Part 11 gap analysis |
+| [flows/README.md](flows/README.md) | Chaining the Jobs into one Domino Flow |
+
+### The boundary, stated once
+
+This is **decision support for retrospective portfolio monitoring**. It may be
+used to prioritise a human review queue and to run fair-lending tests. It must
+never be used to approve or deny an application, to price one, to generate an
+adverse-action reason under 12 CFR 1002.9, or in anything applicant-facing.
+Race, ethnicity, sex and age are excluded from the model because using them in a
+mortgage credit decision is illegal under ECOA; they are retained for monitoring
+only. See [PERSONAS.md](docs/PERSONAS.md#the-decision-support-boundary).
+
+### What the audit found
+
+The headline is not the accuracy gain. Three findings came out of the fairness
+work that the metrics table alone would have hidden:
+
+- **The model under-predicts denial risk for the groups with the highest observed
+  denial rates.** Group calibration ratio is 1.13 for White applicants, 0.85 for
+  Black or African American, 0.63 for American Indian or Alaska Native. Residual
+  disparity is positive and significant for all three minority groups after
+  controlling for DTI, LTV and income. For a review queue this is the damaging
+  direction: those files are never surfaced.
+- **Age is the only axis where the model adds disparity.** Applicants over 74 carry
+  a +1.51pp denial-rate gap in the data and a +4.73pp gap in the model — a ratio of
+  3.12. Every race, ethnicity and sex gap is attenuated, not amplified.
+- **Every disparate impact ratio passes the four-fifths screen** (0.906-0.994).
+  Which is the point: passing that screen is not a clean bill of health.
+
+The promotion gate refuses to release the current version on the calibration
+finding. That is the gate working, not a bug.
 
 Everything below documents the v1 dashboard, its saved models and its API
 contracts, which v2 leaves untouched.

@@ -32,10 +32,9 @@ from pipeline.config import (CATEGORICAL_FEATURES, DATASET_DIR, FEATURES, HOLDOU
                              TARGET_NOTE, TRAIN_YEARS, VALIDATION_YEAR, assert_no_leakage)
 from pipeline.explain import logistic_coefficients, shap_report
 from pipeline.fairness import build_report, summary_table, to_frame
-from pipeline.models import LightGBMModel, PlattCalibrated, build_logistic_regression
+from pipeline.models import LightGBMModel, PlattCalibrated
 
 REGISTERED_MODEL_NAME = os.getenv('HMDA_REGISTERED_MODEL', 'hmda-denial-lightgbm')
-LR_C_GRID = [0.01, 0.1, 1.0, 10.0]
 
 
 def utc_now():
@@ -68,23 +67,23 @@ def resolve_data_dir(explicit=None):
 # ---------------------------------------------------------------------------
 # Modelling steps
 # ---------------------------------------------------------------------------
-def fit_baseline(X_train, y_train, X_validation, y_validation, seed=SEED, grid=LR_C_GRID):
-    """L2 logistic regression; the ridge strength is chosen on validation AUC-PR.
+def fit_baseline(X_train, y_train, X_validation, y_validation, seed=SEED,
+                 trials=12, timeout=300, search_subsample=25000):
+    """Tune the whole regularised logistic family, not one arbitrary ridge.
 
-    Tuning the baseline matters: an untuned baseline makes the challenger look
-    better than it is.
+    An untuned baseline makes the challenger look better than it is, and a single
+    L2 fit cannot answer whether the gap is about model class or about penalty.
+    This searches unregularised / L1 / L2 / elastic net over C (and l1_ratio),
+    selecting on validation AUC-PR, and records coefficient sparsity so the L1
+    arm's feature-selection claim is visible rather than asserted.
     """
-    trials = []
-    best_model, best_score = None, -np.inf
-    for C in grid:
-        model = build_logistic_regression(C=C, seed=seed)
-        model.fit(X_train, y_train)
-        score = M.threshold_free(y_validation, model.predict_proba(X_validation)[:, 1])['auc_pr']
-        trials.append({'C': C, 'validation_auc_pr': score})
-        if score > best_score:
-            best_model, best_score = model, score
-    return best_model, {'grid': grid, 'selected_C': best_model.named_steps['classifier'].C,
-                        'criterion': 'validation AUC-PR', 'trials': trials}
+    from pipeline.baselines import tune_linear_models
+    model, spec, report = tune_linear_models(X_train, y_train, X_validation, y_validation,
+                                             n_trials=trials, timeout=timeout, seed=seed,
+                                             search_subsample=search_subsample)
+    report['criterion'] = 'validation AUC-PR'
+    report['selected_family'] = spec.name if hasattr(spec, 'name') else str(spec)
+    return model, report
 
 
 def fit_lightgbm(X_train, y_train, X_validation, y_validation, trials, timeout, sampler,
@@ -205,7 +204,10 @@ def execute(args):
         # ---------------- baseline ----------------
         print('[hmda-v2] fitting logistic-regression baseline', flush=True)
         baseline, baseline_search = fit_baseline(X['train'], y['train'], X['validation'],
-                                                 y['validation'], seed=args.seed)
+                                                 y['validation'], seed=args.seed,
+                                                 trials=args.linear_trials,
+                                                 timeout=args.linear_timeout)
+        print(f"[hmda-v2] linear family winner: {baseline_search['selected_family']}", flush=True)
         baseline_scorer = baseline
         if args.calibrate:
             baseline_scorer = PlattCalibrated(baseline).fit(X['validation'], y['validation'])
@@ -240,6 +242,21 @@ def execute(args):
             'validation': M.evaluate(y['validation'], challenger_scores['validation'], challenger_threshold),
             'holdout': M.evaluate(y['holdout'], challenger_scores['holdout'], challenger_threshold),
             'search': search, 'threshold_selection': challenger_threshold_report}
+
+        # ---------------- model-selection justification ----------------
+        from pipeline.baselines import (child_run_payloads, json_report, markdown_table,
+                                        mlflow_payload, selection_frame, selection_report)
+        selection = selection_report(
+            baseline_search, holdout=(X['holdout'], y['holdout']),
+            lightgbm={'validation': results['lightgbm_tuned']['validation'],
+                      'holdout': results['lightgbm_tuned']['holdout']})
+        (run_dir / 'reports/model_selection.json').write_text(
+            json.dumps({'search': json_report(baseline_search), 'selection': selection},
+                       indent=2, default=str))
+        selection_frame(selection).to_csv(run_dir / 'reports/model_selection.csv', index=False)
+        (run_dir / 'reports/model_selection.md').write_text(markdown_table(selection))
+        linear_params, linear_metrics = mlflow_payload(baseline_search)
+        print('[hmda-v2] ' + selection['verdict'], flush=True)
 
         # ---------------- comparison ----------------
         table = comparison_table(results)
@@ -385,7 +402,9 @@ def execute(args):
                         mlflow.log_param('tuning.trials_completed', search['trial_states']['COMPLETE'])
                         mlflow.log_param('tuning.trials_pruned', search['trial_states']['PRUNED'])
                     else:
-                        mlflow.log_param('lr.C', baseline_search['selected_C'])
+                        mlflow.log_param('lr.family', baseline_search['selected_family'])
+                        mlflow.log_params(linear_params)
+                        mlflow.log_metrics(linear_metrics)
                     mlflow.log_metrics(flatten_metrics('validation', results[name]['validation']))
                     mlflow.log_metrics(flatten_metrics('holdout', results[name]['holdout']))
             mlflow.log_metrics({f'holdout.{row["model"]}.{k}': float(row[k])
@@ -398,6 +417,7 @@ def execute(args):
                              'reports/logistic_coefficients.json', 'reports/logistic_coefficients.csv',
                              'reports/interpretation.json', 'reports/interpretation.txt',
                              'reports/bias_decomposition.json', 'reports/fairness_glossary.csv',
+                             'reports/model_selection.json', 'reports/model_selection.md',
                              'models/model_card.json']:
                 mlflow.log_artifact(str(run_dir / relative), artifact_path=str(Path(relative).parent))
             for plot in sorted((run_dir / 'plots').glob('*.png')):
@@ -477,6 +497,10 @@ def parser():
     p.add_argument('--registered-model-name', default=REGISTERED_MODEL_NAME)
     p.add_argument('--no-calibrate', dest='calibrate', action='store_false',
                    help='Skip Platt scaling; raw class-weighted scores stay uncalibrated')
+    p.add_argument('--linear-trials', type=int, default=12,
+                   help='Optuna trials per regularised-logistic family')
+    p.add_argument('--linear-timeout', type=int, default=300,
+                   help='Per-family wall-clock budget; saga/elastic net is the cost centre')
     p.add_argument('--cost-false-negative', type=float, default=10.0,
                    help='Relative cost of a missed denial, used only for the cost-sensitivity '
                         'table; the ratio is a business input the model cannot supply')
