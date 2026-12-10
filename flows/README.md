@@ -1,0 +1,285 @@
+# Domino Flows: the HMDA v2 pipeline as one DAG
+
+Jobs 8, 11 and 13 already ran these steps in the right order, each reading the
+previous one's output. That ordering lived in a person's head and in
+`docs/FAILED_JOBS.md`. This Flow makes it a typed, executable DAG.
+
+**It is the same pipeline, not a second one.** Every node shells out to the exact
+command the standalone Job ran. If the Flow and the Jobs ever disagree, it is a
+bug in one thin adapter under `flows/stages/`, not two diverging pipelines.
+
+```
+┌──────────────────────────────────────┐
+│ n0  Gate 1: Preflight                │  jobs/preflight_check.py --mode all
+│     schema · leakage · balance ·     │  ✗ failure here stops the DAG
+│     drift · serving                  │     before any training compute
+└──────────────┬───────────────────────┘
+               │ {status, data_dir, rows, checks[]}
+┌──────────────▼───────────────────────┐
+│ n1  Stage 2: Build Dataset           │  jobs/build_hmda_dataset.py
+│     raw/ + leakage-free clean/       │
+└──────────────┬───────────────────────┘
+               │ {dataset_dir, raw_dir, clean{rows,sha256,denial_rate}}
+┌──────────────▼───────────────────────┐
+│ n2  Stage 3: Train                   │  python -m pipeline.train
+│     tune · explain · audit · register│  (medium-k8s, 20 GiB)
+└──────────────┬───────────────────────┘
+               │ {holdout metrics, paired bootstrap, fairness, contract, registry version}
+┌──────────────▼───────────────────────┐
+│ n3  Gate 4: Promotion check          │  flows/stages/promotion_gate.py
+│     leakage · lift · floors ·        │  advisory decision record
+│     four-fifths · provenance         │
+└──────────────────────────────────────┘
+```
+
+## Requirements
+
+| Requirement | Status in this project |
+|---|---|
+| `flytekit` | installed, 1.15.5 |
+| `flytekitplugins-dominojob` | installed, 0.18.10 |
+| Flows-enabled deployment | yes — `~/.flyte/config.yaml` → `/domino/workflows/config.yaml`, admin `dns:///127.0.0.1:8764`, console `<deployment>/flows` |
+
+If you move this project to a Compute Environment without those two packages,
+`flows/hmda_pipeline.py` will not import. The four stage scripts under
+`flows/stages/` have no flytekit dependency at all — they are ordinary Python
+that reads `/workflow/inputs` and writes `/workflow/outputs/o0` — so they can be
+rehearsed without Flows (see [Rehearsing a node](#rehearsing-a-node-without-flows)).
+
+## Register and run
+
+Flow nodes execute against the **remote** repository state, not your working
+copy. Commit and push first, or the nodes run older code.
+
+```bash
+# 1. push (this project's Git credential is read-only, so see the caveat below)
+git add -A && git commit -m "..." && git push
+
+# 2. run the honest pipeline
+PYTHONPATH=/mnt/code pyflyte run --remote \
+    flows/hmda_pipeline.py hmda_denial_pipeline \
+    --trials 40 --tuning_timeout 1800 --tracking required --register
+
+# 3. demonstrate the gate stopping the DAG: node n0 fails, n1-n3 never schedule
+PYTHONPATH=/mnt/code pyflyte run --remote \
+    flows/hmda_pipeline.py hmda_denial_pipeline \
+    --preflight_mode leakage
+
+# 4. a fast end-to-end shakeout (minutes, no registry write)
+PYTHONPATH=/mnt/code pyflyte run --remote \
+    flows/hmda_pipeline.py hmda_denial_pipeline \
+    --trials 3 --tuning_timeout 120 --tracking off --register false
+```
+
+`pyflyte run --remote` registers and launches in one step and prints an
+execution name. Open it in the Flows console, or poll it:
+
+```python
+from flytekit.remote import FlyteRemote
+from flytekit.configuration import Config
+
+PHASES = {0: 'UNDEFINED', 1: 'QUEUED', 2: 'RUNNING', 3: 'SUCCEEDING', 4: 'SUCCEEDED',
+          5: 'FAILING', 6: 'FAILED', 7: 'ABORTED', 8: 'TIMED_OUT'}
+remote = FlyteRemote(config=Config.auto(), default_project='<DOMINO_PROJECT_ID>',
+                     default_domain='development')
+execution = remote.fetch_execution(name='<execution-name>')
+remote.sync(execution, sync_nodes=True)
+print(PHASES[execution.closure.phase])
+for node_id, node in sorted(execution.node_executions.items()):
+    print(node_id, PHASES[node.closure.phase])          # n0 FAILED, n1-n3 never appear
+```
+
+To read the failing node's traceback:
+
+```python
+for node_id, node in execution.node_executions.items():
+    if PHASES[node.closure.phase] in {'FAILED', 'FAILING'}:
+        for te in (node.task_executions or []):
+            error = remote.client.get_task_execution(te.id).closure.error
+            if error:
+                print(f'=== {node_id} ===\n{error.message}')
+```
+
+## Flow node ↔ standalone Job
+
+This is the mapping a reviewer should check: Flows is an orchestration upgrade
+over the Jobs we already ran, not a different pipeline.
+
+| Flow node | Stage adapter | Command it runs | Equivalent standalone Job |
+|---|---|---|---|
+| `n0` Gate 1: Preflight | `flows/stages/preflight.py` | `python jobs/preflight_check.py --mode <mode> [--data-dir ...]` | **Job #8** (`--mode all`, Succeeded) and **Job #9** (`--mode leakage`, Failed) |
+| `n1` Stage 2: Build Dataset | `flows/stages/build_dataset.py` | `python jobs/build_hmda_dataset.py [--source ...] [--dataset-dir ...]` | **Job #11** (Succeeded, after #7 exposed the `SameFileError`) |
+| `n2` Stage 3: Train | `flows/stages/train_model.py` | `python -m pipeline.train --data-dir ... --trials ... --tracking required --register` | **Job #13** (Succeeded, registered `hmda-denial-lightgbm` v4) |
+| `n3` Gate 4: Promotion check | `flows/stages/promotion_gate.py` | the gate itself — see below | *no standalone equivalent*; this check previously happened by a human reading `reports/` |
+
+Launch the standalone versions with
+`python scripts/domino_ops.py demo-failed-job --fault leakage` and the commands
+in `docs/FAILED_JOBS.md`. Those remain the right tool for debugging a single
+step; the Flow is for running the sequence.
+
+### What the Flow adds over the four Jobs
+
+1. **The gate is load bearing.** With `--preflight_mode leakage`, node `n0`
+   exits 1 and `n1`, `n2`, `n3` are never scheduled. Running the Jobs by hand,
+   nothing stops someone from starting the training Job anyway.
+2. **The hand-off is typed data, not a filesystem convention.** Each node reads
+   the previous node's JSON payload and refuses to proceed unless it says
+   `status: succeeded` (`_stage.require_upstream`). Node `n1` builds the Dataset
+   from the *same* cohort directory the gate approved.
+3. **The failing node is named.** The Flows console shows which of the four
+   nodes failed and its traceback, instead of four separate Job runs to
+   correlate by timestamp.
+4. **The promotion decision is recorded.** Node `n3` turns "is this model
+   promotable" into a JSON decision record with the evidence attached.
+5. **One execution is one lineage.** All four Jobs are children of a single
+   execution, so "which dataset build produced the model registered on Tuesday"
+   stops being archaeology.
+
+## Node 4: the promotion gate
+
+It does **not** promote anything. Promotion into the live App or a Model API
+stays an explicit human action (`docs/PRODUCTION_READINESS.md`). The gate
+produces an advisory pass/fail with evidence, written to
+`/mnt/artifacts/hmda-promotion/decision_<timestamp>.json`.
+
+| Check | Fails when | Default |
+|---|---|---|
+| `leakage_contract` | `assert_no_leakage` trips on the recorded feature list, or a protected attribute is in it | — |
+| `challenger_beats_baseline` | LightGBM's AUC-PR is not above the logistic baseline's with a paired bootstrap interval excluding zero | — |
+| `holdout_performance` | ROC-AUC, AUC-PR or denial recall is below its floor | 0.75 / 0.45 / 0.35 |
+| `four_fifths` | the lowest adverse impact ratio across axes/intersections is below the floor, or any group fails the four-fifths rule | 0.80 |
+| `provenance` | no `model_sha256`, or registration was requested but recorded no version | — |
+
+The floors sit below the current holdout run (ROC-AUC 0.7973, AUC-PR 0.5278,
+denial recall 0.4296), so an ordinary rerun passes while a materially degraded
+model does not. They are **Flow inputs, not constants** — moving one is a
+visible act recorded on the execution, which is the point.
+
+The gate re-runs `assert_no_leakage` even though node `n0` already did. A gate
+that trusts its input is not a gate, and the check costs microseconds.
+
+### Relationship to `pipeline/approval.py`
+
+`pipeline/approval.py` and `scripts/governance.py` implement the registry-side
+promotion control: the same style of machine-checkable criteria, plus a named
+human approver, writing the decision onto the registered model version. The two
+overlap deliberately but operate at different points:
+
+| | `flows/stages/promotion_gate.py` | `pipeline/approval.py` |
+|---|---|---|
+| Input | the training node's flow payload | the artifacts behind a **registered** model version |
+| Runs | inside every Flow execution, including `--register false` | when someone proposes promoting a version |
+| Output | an advisory decision record; fails the Flow | an approval record written onto the version |
+
+The sensible consolidation is for node `n3` to shell out to
+`python scripts/governance.py check --version <n>` once the Flow registers a
+version, and keep the payload-based checks only for the `--register false`
+path. That was not done here because the two were written in the same pass and
+the criteria thresholds have not yet been reconciled — **do that reconciliation
+before anyone relies on both.**
+
+## Failure semantics
+
+* `retries=0` on every node, deliberately. These are gates. A leakage failure or
+  a four-fifths failure is a true finding; retrying it would hide it.
+* A failing stage writes **no** `o0`, so Flyte cannot propagate a partial result.
+* Stage failures print the same banner style as the Jobs — what failed, how to
+  fix it, where the report is, and a pointer to `docs/FAILED_JOBS.md`.
+* Child-process stderr is merged into stdout so the preflight banner appears in
+  the node's log in the right order relative to the `PASS` lines.
+* Per-node timeouts: 30 min (preflight), 60 min (build), 240 min (train),
+  20 min (gate).
+
+## Known constraints on this deployment
+
+**Read-only Git credential.** `.claude-brief.md` records that this project's Git
+credential cannot push. `use_latest=True` resolves `branches/main` at commit
+`29b9e7e`, which predates the v2 pipeline — so a Flow launched today would run
+the *old* code. Three options, in order of preference:
+
+1. push `hmda-v2-pipeline` and set the project's default branch, then relaunch;
+2. pin `MainRepoGitRef` on each `DominoJobConfig` to the branch once it is
+   pushed;
+3. use the Dataset code bridge — `python scripts/domino_ops.py push-code` ships
+   `pipeline/`, `jobs/` and `scripts/` to `/mnt/data/<dataset>/code`, and the
+   stage `Command` becomes
+   `PYTHONPATH=/mnt/data/HMDA-Loan-Analysis/code python /mnt/data/HMDA-Loan-Analysis/code/flows/stages/preflight.py`.
+   `_stage.CODE_ROOT` resolves from `__file__`, so the adapters already work from
+   that location — but `CODE_PATHS` in `scripts/domino_ops.py` does not yet
+   include `flows/`, so the bridge needs that one-line addition first.
+
+**Dataset mounts.** `resolveJobDefaults` unconditionally overwrites
+`DatasetSnapshots`, and this project resolves to `[]`. The nodes therefore get
+whatever the project's defaults mount. That is survivable because
+`pipeline.train.resolve_data_dir` falls back from
+`/mnt/data/HMDA-Loan-Analysis/raw` to `/mnt/artifacts/hmda-v2-staging`, and
+because `data_dir` / `dataset_dir` are Flow inputs you can set explicitly. If
+you want a pinned snapshot, set `DatasetSnapshots` with a `snapshotVersion` that
+really exists — an invalid version returns a 500 at job creation, not a
+validation error.
+
+**Cross-node filesystem.** Each node is a separate Domino Job with its own
+`/mnt/artifacts`. Node `n2`'s run directory is **not** visible to node `n3`,
+which is why `train_model.py` extracts the metrics the gate needs into the flow
+payload rather than passing a path. Anything that must survive the node boundary
+goes into the payload or into the Dataset.
+
+**Hardware.** Only the training node overrides the project default
+(`medium-k8s`, 20 GiB) — the 125k-row cohort plus SHAP needs ~4 GB, and the
+project default tier is small. Explicit `DominoJobConfig` fields survive
+`use_latest=True`; `DatasetSnapshots` is the documented exception.
+
+## Rehearsing a node without Flows
+
+The stage adapters read `FLYTE_INPUTS_LOCAL_DIR` and `FLYTE_OUTPUTS_LOCAL_DIR`,
+so the whole chain can be rehearsed locally before anything is registered:
+
+```bash
+export FLYTE_INPUTS_LOCAL_DIR=/tmp/rehearsal/in
+export FLYTE_OUTPUTS_LOCAL_DIR=/tmp/rehearsal/out
+mkdir -p "$FLYTE_INPUTS_LOCAL_DIR" "$FLYTE_OUTPUTS_LOCAL_DIR"
+
+printf 'all' > "$FLYTE_INPUTS_LOCAL_DIR/mode"
+printf '/mnt/artifacts/hmda-v2-staging/raw' > "$FLYTE_INPUTS_LOCAL_DIR/data_dir"
+python flows/stages/preflight.py                      # exit 0, writes out/o0
+
+cp "$FLYTE_OUTPUTS_LOCAL_DIR/o0" "$FLYTE_INPUTS_LOCAL_DIR/preflight"
+python flows/stages/build_dataset.py                  # chain continues
+```
+
+Swap `all` for `leakage` to watch node 1 exit 1 and write no output, which is the
+behaviour the DAG relies on.
+
+### What was verified this way
+
+All four adapters were rehearsed locally against the real 125,000-row cohort on
+2026-12-10, before any Flow was registered:
+
+| Rehearsal | Result |
+|---|---|
+| `preflight.py --mode all` | exit 0; all five gates passed; payload carried `{train: 74999, validation: 25000, holdout: 25000}` |
+| `preflight.py --mode leakage` | exit 1; banner printed; **no `o0` written** |
+| `build_dataset.py` with a failed preflight payload | exit 1, refused before running anything |
+| `build_dataset.py` with the real payload | exit 0; wrote train/validation/holdout with sha256s; holdout denial rate 0.08716 |
+| `train_model.py` (3 trials, tracking off) | exit 0; holdout ROC-AUC 0.7995, AUC-PR 0.5243, denial recall 0.4277; 4,921-byte payload |
+| `promotion_gate.py` on that payload | exit 0; all five checks passed; lowest adverse impact ratio 0.909 on `applicant_age__derived_race` across 7 axes |
+| `promotion_gate.py` on a payload with an injected leak, a zero-crossing interval, recall 0.11 and AIR 0.71 | exit 1; all five checks failed; no `o0` written |
+
+The `@workflow` itself was compiled against this deployment's Flows control
+plane (`pyflyte`-free, by importing the module), which resolved the project's
+job defaults and produced the DAG `n0 → n1 → n2 → n3`. **No Flow has been
+registered or executed remotely**, because that requires pushing the branch.
+
+## Files
+
+```
+flows/
+  hmda_pipeline.py          the @workflow and its four DominoJobTasks
+  README.md                 this file
+  stages/
+    _stage.py               input/output plumbing, subprocess tee, failure banner
+    preflight.py            node 1 adapter → jobs/preflight_check.py
+    build_dataset.py        node 2 adapter → jobs/build_hmda_dataset.py
+    train_model.py          node 3 adapter → python -m pipeline.train
+    promotion_gate.py       node 4, the only stage with logic of its own
+```

@@ -86,7 +86,7 @@ def push_dataset(args):
     print(json.dumps({'dataset': args.dataset, 'dataset_id': target, 'uploaded': uploaded}, indent=2))
 
 
-CODE_PATHS = ['pipeline', 'jobs', 'scripts', 'model.py', 'requirements-v2.txt']
+CODE_PATHS = ['pipeline', 'jobs', 'scripts', 'flows', 'model.py', 'requirements-v2.txt']
 DATASET_CODE_DIR = '/mnt/data/{dataset}/code'
 
 

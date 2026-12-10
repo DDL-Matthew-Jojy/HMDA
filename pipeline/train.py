@@ -264,6 +264,21 @@ def execute(args):
         (run_dir / 'reports/model_comparison.json').write_text(json.dumps(comparison, indent=2, default=str))
         print('[hmda-v2] ' + comparison['headline'], flush=True)
 
+        # ---------------- business interpretation ----------------
+        # Metric values alone do not tell a lender anything actionable. This turns
+        # them into counts on the real cohort, a review-capacity table and a cost
+        # sensitivity sweep, so the operating point can be argued about in files
+        # and reviewer-hours rather than in decimals.
+        from pipeline.interpretation import build_interpretation, render_interpretation
+        interpretation = build_interpretation(
+            results['lightgbm_tuned']['holdout'], y['holdout'], challenger_scores['holdout'],
+            challenger_threshold_report, period=str(HOLDOUT_YEAR),
+            cost_false_negative=args.cost_false_negative,
+            cost_false_positive=args.cost_false_positive)
+        (run_dir / 'reports/interpretation.json').write_text(json.dumps(interpretation, indent=2, default=str))
+        (run_dir / 'reports/interpretation.txt').write_text(render_interpretation(interpretation))
+        print('[hmda-v2] interpretation, capacity and cost tables written', flush=True)
+
         # ---------------- explanations ----------------
         print('[hmda-v2] computing SHAP and baseline coefficients', flush=True)
         shap_payload, shap_values, shap_sample = shap_report(
@@ -288,6 +303,31 @@ def execute(args):
                                           bootstrap=not args.no_bootstrap,
                                           run_proxy_probe=(name == 'lightgbm_tuned' and not args.no_proxy_probe))
         (run_dir / 'reports/fairness.json').write_text(json.dumps(fairness, indent=2, default=str))
+
+        # Separate bias in the data from bias the model adds. A raw group gap is a
+        # property of the lending record; what this run is accountable for is the
+        # difference between that gap and the one its own scores produce, and what
+        # survives conditioning on the legitimate factors we can actually observe.
+        from pipeline.bias_decomposition import (build_report as bias_report, conditional_frame,
+                                                 headline as bias_headline, regression_frame,
+                                                 residual_frame, to_frame as bias_data_vs_model)
+        from pipeline.fairness import glossary_frame
+        decomposition = bias_report(parts['holdout'], challenger_scores['holdout'], challenger_threshold)
+        (run_dir / 'reports/bias_decomposition.json').write_text(json.dumps(decomposition, indent=2, default=str))
+        for axis in PROTECTED_COLUMNS:
+            for name, builder in [('data_vs_model', lambda a: bias_data_vs_model(decomposition, a)),
+                                  ('conditional', lambda a: conditional_frame(decomposition, a, 'data')),
+                                  ('regression', lambda a: regression_frame(decomposition, a, 'data')),
+                                  ('residual', lambda a: residual_frame(decomposition, a))]:
+                try:
+                    table = builder(axis)
+                except Exception:
+                    continue
+                if table is not None and not table.empty:
+                    table.to_csv(run_dir / f'reports/bias_{name}_{axis}.csv', index=False)
+        glossary_frame().to_csv(run_dir / 'reports/fairness_glossary.csv', index=False)
+        manifest['bias_headline'] = bias_headline(decomposition, 'derived_race')
+        print('[hmda-v2] ' + str(manifest['bias_headline'])[:300], flush=True)
         summary = summary_table(fairness['lightgbm_tuned'])
         summary.to_csv(run_dir / 'reports/fairness_summary.csv', index=False)
         for axis in PROTECTED_COLUMNS:
@@ -356,14 +396,14 @@ def execute(args):
                              'reports/fairness.json', 'reports/fairness_summary.csv',
                              'reports/shap_lightgbm.json', 'reports/shap_importance.csv',
                              'reports/logistic_coefficients.json', 'reports/logistic_coefficients.csv',
+                             'reports/interpretation.json', 'reports/interpretation.txt',
+                             'reports/bias_decomposition.json', 'reports/fairness_glossary.csv',
                              'models/model_card.json']:
                 mlflow.log_artifact(str(run_dir / relative), artifact_path=str(Path(relative).parent))
             for plot in sorted((run_dir / 'plots').glob('*.png')):
                 mlflow.log_artifact(str(plot), artifact_path='plots')
-            for axis in PROTECTED_COLUMNS:
-                path = run_dir / f'reports/fairness_{axis}.csv'
-                if path.is_file():
-                    mlflow.log_artifact(str(path), artifact_path='reports')
+            for path in sorted((run_dir / 'reports').glob('*.csv')):
+                mlflow.log_artifact(str(path), artifact_path='reports')
 
             if args.register:
                 from pipeline.serving import HMDADenialScorer, scoring_example, scoring_signature
@@ -437,6 +477,11 @@ def parser():
     p.add_argument('--registered-model-name', default=REGISTERED_MODEL_NAME)
     p.add_argument('--no-calibrate', dest='calibrate', action='store_false',
                    help='Skip Platt scaling; raw class-weighted scores stay uncalibrated')
+    p.add_argument('--cost-false-negative', type=float, default=10.0,
+                   help='Relative cost of a missed denial, used only for the cost-sensitivity '
+                        'table; the ratio is a business input the model cannot supply')
+    p.add_argument('--cost-false-positive', type=float, default=1.0,
+                   help='Relative cost of a falsely flagged approval')
     p.add_argument('--no-bootstrap', action='store_true')
     p.add_argument('--no-proxy-probe', action='store_true')
     return p
