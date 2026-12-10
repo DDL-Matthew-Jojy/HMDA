@@ -57,8 +57,24 @@ def main():
                    'Set the Flow input `tracking` to "required" (Domino injects the managed MLflow '
                    'URI into the node), or set `register` to false. There is no local mlruns fallback.')
 
+    # Each Domino Job gets its own /mnt/artifacts, so the cleaned copy node 2
+    # wrote is not visible here. Train from the immutable Dataset snapshot that
+    # node 1 approved and node 2 validated - the bytes are the same, and pinning
+    # a snapshot is what makes the execution reproducible. `raw_dir` is kept as a
+    # fallback for a single-machine rehearsal where the paths do coexist.
+    cohort = next((c for c in (upstream.get('approved_cohort'), upstream.get('source'),
+                                upstream.get('raw_dir'))
+                   if c and Path(c).is_dir()), None)
+    if not cohort:
+        _stage.die('train',
+                   f"neither the approved cohort {upstream.get('approved_cohort')!r} nor the build output "
+                   f"{upstream.get('raw_dir')!r} is readable from this node",
+                   'Mount the Dataset snapshot on this node (flows/hmda_pipeline.py pins it via '
+                   'DatasetSnapshots) rather than relying on an upstream node\'s /mnt/artifacts, '
+                   'which is per-Job and not shared.')
+
     argv = [sys.executable, '-m', 'pipeline.train',
-            '--data-dir', upstream['raw_dir'],
+            '--data-dir', cohort,
             '--trials', trials, '--timeout', timeout, '--sampler', sampler,
             '--tracking', tracking]
     if register:

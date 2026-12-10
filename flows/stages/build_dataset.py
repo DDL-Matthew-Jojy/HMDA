@@ -45,6 +45,10 @@ def main():
     _stage.write_output({
         'stage': 'build_dataset', 'status': 'succeeded',
         'dataset_dir': target,
+        # The cohort the preflight gate approved, carried forward so the training
+        # node trains on those exact bytes. `dataset_dir`/`raw_dir` below are this
+        # node's own artifacts and are NOT readable from another Job.
+        'approved_cohort': upstream.get('data_dir'),
         'raw_dir': str(Path(target) / 'raw'),
         'source': upstream.get('data_dir'),
         'clean': manifest.get('clean'),

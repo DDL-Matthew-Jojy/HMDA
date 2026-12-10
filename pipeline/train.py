@@ -53,9 +53,23 @@ def git_provenance():
 
 
 def resolve_data_dir(explicit=None):
-    """Prefer an explicit path, then the mounted Domino Dataset, then local staging."""
-    candidates = [Path(explicit)] if explicit else []
-    candidates += [DATASET_DIR / 'raw', DATASET_DIR, STAGING_DIR / 'raw', STAGING_DIR]
+    """Resolve the cohort directory. An explicit path is honoured or it fails.
+
+    Falling back from an explicit `--data-dir` to the mounted Dataset was a
+    correctness bug, not a convenience: a Flow node asked for one cohort,
+    silently trained on another, and reported success. Searching the defaults is
+    only reasonable when the caller named nothing.
+    """
+    if explicit:
+        candidate = Path(explicit)
+        if (candidate / f'hmda_{HOLDOUT_YEAR}.parquet').is_file():
+            return candidate
+        raise FileNotFoundError(
+            f'--data-dir {candidate} does not contain hmda_{HOLDOUT_YEAR}.parquet. Refusing to fall '
+            'back to another cohort: a run that trains on data the caller did not ask for is worse '
+            'than a run that stops. Note that each Domino Job has its own /mnt/artifacts, so a path '
+            'produced by an upstream Job is not visible here - pass a Dataset path instead.')
+    candidates = [DATASET_DIR / 'raw', DATASET_DIR, STAGING_DIR / 'raw', STAGING_DIR]
     for candidate in candidates:
         if (candidate / f'hmda_{HOLDOUT_YEAR}.parquet').is_file():
             return candidate
