@@ -337,11 +337,11 @@ def execute(args):
                                   ('regression', lambda a: regression_frame(decomposition, a, 'data')),
                                   ('residual', lambda a: residual_frame(decomposition, a))]:
                 try:
-                    table = builder(axis)
+                    frame_out = builder(axis)
                 except Exception:
                     continue
-                if table is not None and not table.empty:
-                    table.to_csv(run_dir / f'reports/bias_{name}_{axis}.csv', index=False)
+                if frame_out is not None and not frame_out.empty:
+                    frame_out.to_csv(run_dir / f'reports/bias_{name}_{axis}.csv', index=False)
         glossary_frame().to_csv(run_dir / 'reports/fairness_glossary.csv', index=False)
         manifest['bias_headline'] = bias_headline(decomposition, 'derived_race')
         print('[hmda-v2] ' + str(manifest['bias_headline'])[:300], flush=True)
