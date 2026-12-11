@@ -176,7 +176,7 @@ def load_splits(splits_dir):
 # Modelling steps
 # ---------------------------------------------------------------------------
 def fit_baseline(X_train, y_train, X_validation, y_validation, seed=SEED,
-                 trials=12, timeout=300, search_subsample=25000):
+                 trials=12, timeout=300, search_subsample=25000, refit_max_rows=2_000_000):
     """Tune the whole regularised logistic family, not one arbitrary ridge.
 
     An untuned baseline makes the challenger look better than it is, and a single
@@ -186,9 +186,25 @@ def fit_baseline(X_train, y_train, X_validation, y_validation, seed=SEED,
     arm's feature-selection claim is visible rather than asserted.
     """
     from pipeline.baselines import tune_linear_models
+
+    # One-hot on state_code gives an ~80-column DENSE design matrix. At 12.2M
+    # training rows that is 7.8 GB per fit, and the family fits four, which is
+    # what killed the first full-cohort run at 16.5 GB. A logistic regression's
+    # learning curve is flat long before two million rows, so the refit is
+    # capped - stratified, so the denial rate is preserved - and the cap is
+    # recorded in the report rather than left implicit. LightGBM still trains on
+    # every row; `linear_refit_rows` in the comparison says so.
+    index = M_sample_index(y_train, refit_max_rows, seed)
+    capped = len(index) < len(y_train)
+    if capped:
+        X_train, y_train = X_train.iloc[index], np.asarray(y_train)[index]
+
     model, spec, report = tune_linear_models(X_train, y_train, X_validation, y_validation,
                                              n_trials=trials, timeout=timeout, seed=seed,
                                              search_subsample=search_subsample)
+    report['refit_rows'] = int(len(y_train))
+    report['refit_capped'] = bool(capped)
+    report['refit_cap'] = refit_max_rows
     report['criterion'] = 'validation AUC-PR'
     report['selected_spec'] = spec
     report['selected_family'] = (getattr(spec, 'name', None)
@@ -327,7 +343,8 @@ def execute(args):
         baseline, baseline_search = fit_baseline(X['train'], y['train'], X['validation'],
                                                  y['validation'], seed=args.seed,
                                                  trials=args.linear_trials,
-                                                 timeout=args.linear_timeout)
+                                                 timeout=args.linear_timeout,
+                                                 refit_max_rows=args.linear_max_rows)
         print(f"[hmda-v2] linear family winner: {baseline_search['selected_family']}", flush=True)
         baseline_scorer = baseline
         if args.calibrate:
@@ -400,6 +417,13 @@ def execute(args):
             payload['rows_resampled'] = int(len(boot_y))
             payload['holdout_rows'] = int(len(y['holdout']))
         comparison = {'holdout_year': HOLDOUT_YEAR, 'target_note': TARGET_NOTE,
+                      'training_rows': {'lightgbm_tuned': int(len(y['train'])),
+                                        'logistic_regression': baseline_search.get('refit_rows')},
+                      'training_rows_note': (
+                          'LightGBM trains on every training row. The linear family is refitted on a '
+                          'stratified cap because one-hot state_code makes its design matrix dense; '
+                          'see --linear-max-rows. Treat the comparison as indicative of model class, '
+                          'not as a like-for-like sample-size experiment.'),
                       'table': table.to_dict(orient='records'),
                       'paired_bootstrap_difference': paired,
                       'bootstrap_intervals': intervals,
@@ -637,6 +661,9 @@ def parser():
                    help='Skip Platt scaling; raw class-weighted scores stay uncalibrated')
     p.add_argument('--linear-trials', type=int, default=12,
                    help='Optuna trials per regularised-logistic family')
+    p.add_argument('--linear-max-rows', type=int, default=2_000_000,
+                   help='Cap on rows the linear family is refitted on. One-hot state_code makes '
+                        'the design matrix dense, so 12.2M rows is ~7.8 GB per fit')
     p.add_argument('--linear-timeout', type=int, default=300,
                    help='Per-family wall-clock budget; saga/elastic net is the cost centre')
     p.add_argument('--cost-false-negative', type=float, default=10.0,
