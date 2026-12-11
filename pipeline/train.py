@@ -78,6 +78,44 @@ def resolve_data_dir(explicit=None):
         '. Attach the Domino Dataset or set HMDA_V2_DATA_DIR.')
 
 
+# Columns that are 0/1 or a small integer; int64 is 8 bytes a row for nothing.
+NARROW_INTS = {'denied': 'int8', 'action_taken': 'int8', 'source_year': 'int16',
+               'reporter_claimed_exempt': 'int8', 'income_missing': 'int8',
+               'ltv_missing': 'int8', 'property_value_missing': 'int8',
+               'loan_term_missing': 'int8', 'dti_missing': 'int8',
+               'income_nonpositive': 'int8'}
+
+
+def read_split_frame(path):
+    """Read one cleaned split without materialising a string object per row.
+
+    The split carries seven low-cardinality string columns - loan_type,
+    total_units, state_code and the four protected attributes, 4 to 55 distinct
+    values each. `pd.read_parquet` turns those into Python objects: 12.2M
+    training rows is 85 million of them, and loading the three splits that way
+    took 16.4 GB and an exitCode 137 on a Large tier.
+
+    Dictionary-encoding in Arrow first costs nothing - the Arrow string array is
+    offsets plus bytes, not objects - and `to_pandas()` then yields a Categorical,
+    which is what `models.CategoryCaster` wants anyway. The integer flags are
+    narrowed in the same pass.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = pq.read_table(path)
+    for position, field in enumerate(table.schema):
+        column = table.column(position)
+        if pa.types.is_string(field.type) or pa.types.is_large_string(field.type):
+            table = table.set_column(position, field.name, column.dictionary_encode())
+        elif field.name in NARROW_INTS and pa.types.is_integer(field.type):
+            table = table.set_column(position, field.name,
+                                     column.cast(pa.type_for_alias(NARROW_INTS[field.name])))
+    frame = table.to_pandas()
+    del table
+    return frame
+
+
 def M_sample_index(y, cap, seed):
     """Indices of a stratified draw of at most `cap` rows, preserving the target rate.
 
@@ -114,7 +152,7 @@ def load_splits(splits_dir):
             raise FileNotFoundError(
                 f'{path} not found. Build the splits first:\n'
                 f'    python jobs/build_clean_splits.py --output-dir {splits_dir}')
-        part = pd.read_parquet(path)
+        part = read_split_frame(path)
         if part.empty or part[TARGET].nunique() < 2:
             raise ValueError(f'{path} is empty or single-class')
         parts[name] = part

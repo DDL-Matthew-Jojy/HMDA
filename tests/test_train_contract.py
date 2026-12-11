@@ -153,3 +153,43 @@ def test_bootstrap_cap_is_deterministic():
     rng = np.random.default_rng(4)
     y = rng.binomial(1, 0.09, 50_000)
     assert np.array_equal(train.M_sample_index(y, 5_000, 7), train.M_sample_index(y, 5_000, 7))
+
+
+def test_read_split_frame_avoids_object_columns(tmp_path):
+    """Low-cardinality strings must arrive as Categorical, not Python objects.
+
+    Reading them as objects is what produced 85 million string instances and an
+    OOM kill on a Large tier; this is the regression guard.
+    """
+    import pandas as pd
+    rows = 500
+    pd.DataFrame({
+        'denied': np.random.default_rng(0).integers(0, 2, rows),
+        'source_year': [2025] * rows,
+        'state_code': ['GA', 'CO', 'TX'] * (rows // 3) + ['GA'] * (rows % 3),
+        'derived_race': ['White'] * rows,
+        'income_missing': [0] * rows,
+        'loan_amount': np.arange(rows, dtype=float),
+    }).to_parquet(tmp_path / 'holdout.parquet', index=False)
+
+    frame = train.read_split_frame(tmp_path / 'holdout.parquet')
+    assert not [c for c in frame.columns if frame[c].dtype == object], 'object columns remain'
+    assert str(frame.state_code.dtype) == 'category'
+    assert str(frame.derived_race.dtype) == 'category'
+    assert frame.denied.dtype == np.int8
+    assert frame.source_year.dtype == np.int16
+    assert frame.income_missing.dtype == np.int8
+    assert frame.loan_amount.dtype == np.float64          # values must not be narrowed
+    assert len(frame) == rows
+
+
+def test_read_split_frame_preserves_values(tmp_path):
+    import pandas as pd
+    original = pd.DataFrame({'denied': [0, 1, 1], 'source_year': [2025] * 3,
+                             'state_code': ['GA', 'TX', 'GA'],
+                             'loan_amount': [1.5, 2.25, 3.125]})
+    original.to_parquet(tmp_path / 'holdout.parquet', index=False)
+    frame = train.read_split_frame(tmp_path / 'holdout.parquet')
+    assert list(frame.state_code.astype(str)) == ['GA', 'TX', 'GA']
+    assert list(frame.loan_amount) == [1.5, 2.25, 3.125]
+    assert list(frame.denied) == [0, 1, 1]
