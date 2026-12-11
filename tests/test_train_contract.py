@@ -89,3 +89,67 @@ def test_threshold_rules_the_cli_offers_are_accepted_by_metrics(rule):
     score = np.clip(0.08 + 0.3 * y + rng.normal(0, 0.15, 1500), 0, 1)
     threshold, report = select_threshold(y, score, rule=rule)
     assert 0 < threshold < 1 and report['rule'] == rule
+
+
+# --- pre-built splits and the bootstrap cap -------------------------------
+def _write_splits(tmp_path, years=((2021, 2022, 2023), (2024,), (2025,)), rows=200):
+    """Minimal cleaned splits on disk, in the shape build_clean_splits writes."""
+    import pandas as pd
+    rng = np.random.default_rng(0)
+    for name, group in zip(('train', 'validation', 'holdout'), years):
+        frame = pd.DataFrame({
+            'denied': rng.integers(0, 2, rows),
+            'source_year': rng.choice(group, rows),
+            'loan_amount': rng.normal(3e5, 1e5, rows),
+        })
+        frame.to_parquet(tmp_path / f'{name}.parquet', index=False)
+    return tmp_path
+
+
+def test_load_splits_reads_and_validates_years(tmp_path):
+    parts, manifest = train.load_splits(_write_splits(tmp_path))
+    assert set(parts) == {'train', 'validation', 'holdout'}
+    assert manifest['splits']['holdout']['years'] == [2025]
+    assert manifest['splits']['train']['rows'] == 200
+    assert manifest['splits']['train']['sha256']
+
+
+def test_load_splits_rejects_a_year_in_the_wrong_partition(tmp_path):
+    _write_splits(tmp_path, years=((2021, 2022, 2023), (2024,), (2024,)))
+    with pytest.raises(ValueError, match='holdout split holds years'):
+        train.load_splits(tmp_path)
+
+
+def test_load_splits_names_the_build_command_when_missing(tmp_path):
+    with pytest.raises(FileNotFoundError, match='build_clean_splits'):
+        train.load_splits(tmp_path)
+
+
+def test_load_splits_rejects_a_single_class_split(tmp_path):
+    import pandas as pd
+    _write_splits(tmp_path)
+    pd.DataFrame({'denied': [0] * 50, 'source_year': [2025] * 50,
+                  'loan_amount': [1.0] * 50}).to_parquet(tmp_path / 'holdout.parquet', index=False)
+    with pytest.raises(ValueError, match='empty or single-class'):
+        train.load_splits(tmp_path)
+
+
+def test_bootstrap_cap_returns_everything_when_it_already_fits():
+    y = np.array([0, 1, 0, 1, 1])
+    assert np.array_equal(train.M_sample_index(y, 1000, 42), np.arange(5))
+    assert np.array_equal(train.M_sample_index(y, None, 42), np.arange(5))
+
+
+def test_bootstrap_cap_preserves_the_denial_rate():
+    rng = np.random.default_rng(3)
+    y = rng.binomial(1, 0.09, 200_000)
+    index = train.M_sample_index(y, 20_000, 42)
+    assert len(index) <= 20_200
+    assert abs(y[index].mean() - y.mean()) < 0.005
+    assert len(np.unique(index)) == len(index)          # no row drawn twice
+
+
+def test_bootstrap_cap_is_deterministic():
+    rng = np.random.default_rng(4)
+    y = rng.binomial(1, 0.09, 50_000)
+    assert np.array_equal(train.M_sample_index(y, 5_000, 7), train.M_sample_index(y, 5_000, 7))

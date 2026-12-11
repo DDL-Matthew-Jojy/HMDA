@@ -78,6 +78,62 @@ def resolve_data_dir(explicit=None):
         '. Attach the Domino Dataset or set HMDA_V2_DATA_DIR.')
 
 
+def M_sample_index(y, cap, seed):
+    """Indices of a stratified draw of at most `cap` rows, preserving the target rate.
+
+    Returns everything when the cohort already fits, so small-cohort runs are
+    bit-identical to the uncapped behaviour.
+    """
+    y = np.asarray(y)
+    if cap is None or len(y) <= cap:
+        return np.arange(len(y))
+    rng = np.random.default_rng(seed)
+    chosen = []
+    for value in (0, 1):
+        pool = np.flatnonzero(y == value)
+        take = max(1, int(round(cap * len(pool) / len(y))))
+        chosen.append(rng.choice(pool, size=min(take, len(pool)), replace=False))
+    index = np.sort(np.concatenate(chosen))
+    return index
+
+
+def load_splits(splits_dir):
+    """Read the cleaned splits written by jobs/build_clean_splits.py.
+
+    `clean_all()` builds one frame from every year, which is right for the
+    25,000-row-per-year sample and impossible for the 18.7M-row national cohort.
+    When the splits already exist on disk they are read directly - the cleaning
+    rules were applied in SQL by `pipeline.clean_sql`, which is differentially
+    tested against `clean()` element-wise at zero tolerance.
+    """
+    splits_dir = Path(splits_dir)
+    parts, summary = {}, {}
+    for name in ('train', 'validation', 'holdout'):
+        path = splits_dir / f'{name}.parquet'
+        if not path.is_file():
+            raise FileNotFoundError(
+                f'{path} not found. Build the splits first:\n'
+                f'    python jobs/build_clean_splits.py --output-dir {splits_dir}')
+        part = pd.read_parquet(path)
+        if part.empty or part[TARGET].nunique() < 2:
+            raise ValueError(f'{path} is empty or single-class')
+        parts[name] = part
+        summary[name] = {'path': str(path), 'rows': int(len(part)), 'sha256': sha256(path),
+                         'years': sorted(int(y) for y in part.source_year.unique()),
+                         'denial_rate': float(part[TARGET].mean())}
+
+    # The split is the argument of the whole evaluation; assert it rather than trust it.
+    expected = {'train': set(TRAIN_YEARS), 'validation': {VALIDATION_YEAR}, 'holdout': {HOLDOUT_YEAR}}
+    for name, years in expected.items():
+        actual = set(summary[name]['years'])
+        if actual != years:
+            raise ValueError(f'{name} split holds years {sorted(actual)}, expected {sorted(years)}')
+    manifest_path = splits_dir / 'cleaning_manifest.json'
+    cleaning = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {
+        'note': f'no cleaning_manifest.json beside {splits_dir}'}
+    return parts, {'splits_dir': str(splits_dir), 'splits': summary, 'cleaning': cleaning}
+
+
 # ---------------------------------------------------------------------------
 # Modelling steps
 # ---------------------------------------------------------------------------
@@ -184,18 +240,28 @@ def execute(args):
     parent_run = None
     try:
         # ---------------- data ----------------
-        data_dir = resolve_data_dir(args.data_dir)
-        print(f'[hmda-v2] reading cohort from {data_dir}', flush=True)
-        frame, cleaning_manifest = clean_all(data_dir)
-        manifest['data_dir'] = str(data_dir)
-        manifest['cleaning'] = cleaning_manifest
-        parts = split(frame, TRAIN_YEARS, VALIDATION_YEAR, HOLDOUT_YEAR)
-        for name, part in parts.items():
-            path = run_dir / 'data' / f'{name}.parquet'
-            part.to_parquet(path, index=False)
-            manifest.setdefault('split_files', {})[name] = {'path': str(path), 'rows': int(len(part)),
-                                                            'sha256': sha256(path),
-                                                            'denial_rate': float(part[TARGET].mean())}
+        if args.splits_dir:
+            parts, split_manifest = load_splits(args.splits_dir)
+            manifest.update(data_dir=str(args.splits_dir), **split_manifest)
+            print(f"[hmda-v2] splits from {args.splits_dir}: "
+                  + ', '.join(f"{k} {v['rows']:,}" for k, v in split_manifest['splits'].items()),
+                  flush=True)
+        else:
+            data_dir = resolve_data_dir(args.data_dir)
+            print(f'[hmda-v2] reading cohort from {data_dir}', flush=True)
+            frame, cleaning_manifest = clean_all(data_dir)
+            manifest['data_dir'] = str(data_dir)
+            manifest['cleaning'] = cleaning_manifest
+            parts = split(frame, TRAIN_YEARS, VALIDATION_YEAR, HOLDOUT_YEAR)
+            # Copying the splits into the run is replay evidence; at national scale
+            # it is a quarter of a gigabyte of duplicate parquet, so it is skipped
+            # when the splits already exist on disk under their own hashes.
+            for name, part in parts.items():
+                path = run_dir / 'data' / f'{name}.parquet'
+                part.to_parquet(path, index=False)
+                manifest.setdefault('split_files', {})[name] = {
+                    'path': str(path), 'rows': int(len(part)), 'sha256': sha256(path),
+                    'denial_rate': float(part[TARGET].mean())}
         X = {k: feature_frame(v) for k, v in parts.items()}
         y = {k: v[TARGET].to_numpy() for k, v in parts.items()}
         protected = {k: v[list(PROTECTED_COLUMNS)] for k, v in parts.items()}
@@ -278,13 +344,23 @@ def execute(args):
         # ---------------- comparison ----------------
         table = comparison_table(results)
         table.to_csv(run_dir / 'reports/model_comparison.csv', index=False)
-        paired = M.delong_free_comparison(y['holdout'], baseline_scores['holdout'],
-                                          challenger_scores['holdout'], seed=args.seed)
-        intervals = {name: M.bootstrap_ci(y['holdout'],
-                                          baseline_scores['holdout'] if name == 'logistic_regression'
-                                          else challenger_scores['holdout'],
+        # Bootstrap intervals resample the holdout 400 times. On a 25,000-row
+        # cohort that is free; on 3.2M it is 400 ROC curves over 3.2M rows for
+        # precision no one can see. The draw is capped, stratified on the target
+        # so the denial rate is preserved, and the cap is recorded beside the
+        # interval so nobody reads it as a full-cohort figure.
+        boot_index = M_sample_index(y['holdout'], args.bootstrap_rows, args.seed)
+        boot_y = y['holdout'][boot_index]
+        boot_scores = {'logistic_regression': baseline_scores['holdout'][boot_index],
+                       'lightgbm_tuned': challenger_scores['holdout'][boot_index]}
+        paired = M.delong_free_comparison(boot_y, boot_scores['logistic_regression'],
+                                          boot_scores['lightgbm_tuned'], seed=args.seed)
+        intervals = {name: M.bootstrap_ci(boot_y, boot_scores[name],
                                           results[name]['holdout']['threshold'], seed=args.seed)
                      for name in results}
+        for payload in list(intervals.values()) + [paired]:
+            payload['rows_resampled'] = int(len(boot_y))
+            payload['holdout_rows'] = int(len(y['holdout']))
         comparison = {'holdout_year': HOLDOUT_YEAR, 'target_note': TARGET_NOTE,
                       'table': table.to_dict(orient='records'),
                       'paired_bootstrap_difference': paired,
@@ -497,6 +573,13 @@ def execute(args):
 def parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--data-dir', default=None, help='Directory holding hmda_<year>.parquet')
+    p.add_argument('--splits-dir', default=None,
+                   help='Directory holding pre-built train/validation/holdout.parquet from '
+                        'jobs/build_clean_splits.py; skips in-process cleaning entirely')
+    p.add_argument('--bootstrap-rows', type=int, default=200_000,
+                   help='Cap on rows used for bootstrap intervals. The intervals are a '
+                        'resampling approximation, so beyond a few hundred thousand rows the '
+                        'extra precision is invisible and the cost is not')
     p.add_argument('--output-root', default=str(OUTPUT_ROOT))
     p.add_argument('--trials', type=int, default=40, help='Optuna trial budget')
     p.add_argument('--timeout', type=int, default=1800, help='Optuna wall-clock budget in seconds')
