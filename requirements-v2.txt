@@ -16,3 +16,5 @@ mlflow==3.3.2
 uwsgi
 # Domino SDK, used only by scripts/domino_ops.py (not needed at inference time).
 dominodatalab==2.2.0
+# SQL engine for the ingest scan and the group aggregations (~20-24x over pandas).
+duckdb==2.0.1
