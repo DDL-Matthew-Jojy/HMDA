@@ -420,7 +420,9 @@ def build_year_sql(year, archive_path, output_path, max_rows=DEFAULT_MAX_ROWS_PE
             shutil.copyfileobj(stream, target, length=1 << 22)
 
     try:
-        connection = duckdb.connect()
+        # Sized against the cgroup, not the node - see pipeline/duck.py.
+        from pipeline.duck import connect as duck_connect
+        connection = duck_connect(announce=True)
         connection.execute('PRAGMA enable_progress_bar=false')
         reader = (f"read_csv('{csv_path}', all_varchar=true, header=true, "
                   f"sample_size=-1, ignore_errors=false)")
