@@ -10,13 +10,21 @@ DEFAULT_OPENAI_MODEL = 'gpt-5.4-mini'
 
 
 def provider_status():
+    """Resolve the configured provider.
+
+    Sending data to an external provider requires an explicit opt-in via
+    HMDA_LLM_PROVIDER. The presence of OPENAI_API_KEY is deliberately NOT
+    treated as consent: a key may be set in the environment for an unrelated
+    purpose, and a credential appearing should never by itself start routing
+    questions and evidence off the deployment.
+    """
     gateway = bool(os.getenv('HMDA_AI_GATEWAY_URL') and os.getenv('HMDA_AI_GATEWAY_MODEL'))
+    has_key = bool(os.getenv('OPENAI_API_KEY', '').strip())
     provider = os.getenv('HMDA_LLM_PROVIDER', 'gateway' if gateway else 'local').strip().lower()
     error = None
     if provider == 'openai':
-        configured = bool(os.getenv('OPENAI_API_KEY', '').strip())
-        label = 'OpenAI'
-        if not configured:
+        configured, label = has_key, 'OpenAI'
+        if not has_key:
             error = 'Set OPENAI_API_KEY in the server runtime and restart the backend.'
     elif provider == 'gateway':
         configured, label = gateway, 'Domino AI Gateway'

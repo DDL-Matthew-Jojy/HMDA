@@ -27,7 +27,9 @@ def test_aggregate_evidence_and_target(fixture_service):
     c = TestClient(create_app(fixture_service))
     r = c.post('/api/analyst', json={'message': 'Show aggregate outcomes for 2025'})
     assert r.status_code == 200
-    assert r.json()['evidence'] == c.get('/api/overview?year=2025').json()
+    # /api/overview was retired with the v1 dashboard; compare against the
+    # service directly so this still pins the analyst to the same aggregate.
+    assert r.json()['evidence'] == fixture_service.summary(fixture_service.filtered(2025, None, None))
     assert 'action 3 = denied' in r.json()['target_note']
     assert c.post('/api/analyst', json={'message': 'Explain target'}).json()['evidence']['target'] == analyst.TARGET_NOTE
     assert c.post('/api/analyst', json={'message': 'Show model in 2024'}).status_code == 503
