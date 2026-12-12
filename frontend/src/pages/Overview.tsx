@@ -12,7 +12,12 @@ function Performance(){
  const performance=useApi(`performance?dimension=${dimension}`)
  const rows=(performance.data?.rows||[]).filter((r:any)=>!r.reporting_gap)
  const gaps=(performance.data?.rows||[]).filter((r:any)=>r.reporting_gap)
- const chart=rows.map((r:any)=>({name:r.group,actual_denial_rate:r.actual_denial_rate,predicted_denial_rate:r.predicted_denial_rate}))
+ // Observed rate vs the model's MEAN PREDICTED RISK. These are the two
+ // quantities that should agree. Charting the flagged rate here instead
+ // invited the false reading that the model undercounts every group: the
+ // flagged rate is a function of the 0.28 threshold, not of accuracy.
+ const chart=rows.map((r:any)=>({name:r.group,actual_denial_rate:r.actual_denial_rate,mean_denial_score:r.mean_denial_score}))
+ const worst=rows.reduce((a:any,r:any)=>!a||Math.abs((r.calibration_ratio??1)-1)>Math.abs((a.calibration_ratio??1)-1)?r:a,null)
  return <Panel title="How the model performed across the data"
    subtitle="Pick a dimension. Groups come from HMDA fields held out of training — they label rows for monitoring and are never model inputs.">
   <State request={dimensions}>
@@ -22,10 +27,11 @@ function Performance(){
    </div>
   </State>
   <State request={performance}>
-   <p className="chart-note">Observed denial rate is what actually happened in the 2025 holdout. Predicted denial rate is how often the model flagged at its operating threshold. Separation (ROC-AUC) is how well the model ranks within that group.</p>
+   <p className="chart-note">These two bars should agree. <strong>Observed denial rate</strong> is what actually happened in the 2025 holdout; <strong>average predicted risk</strong> is the mean probability the model assigned to that group. Where they line up, the model has the level roughly right.</p>
    <Chart data={chart} percent horizontal height={Math.max(230,chart.length*52)} series={[
      {key:'actual_denial_rate',name:'Observed denial rate',color:blue},
-     {key:'predicted_denial_rate',name:'Model-flagged rate',color:slate}]}/>
+     {key:'mean_denial_score',name:'Average predicted risk',color:slate}]}/>
+   {worst&&<p className="chart-note">Closest agreement is a calibration ratio of 1.00. The widest miss on this dimension is <strong>{worst.group}</strong> at {dec(worst.calibration_ratio,2)} — the model {(worst.calibration_ratio??1)<1?'under-states':'over-states'} risk for that group. A ratio that moves in different directions across groups is a fair-lending finding in its own right, not just a tuning detail.</p>}
    <div className="table-wrap"><table>
     <thead><tr><th>Group</th><th>Records</th><th>Observed denial rate</th><th>Model-flagged rate</th><th>Separation (ROC-AUC)</th><th>Denial recall</th><th>Calibration ratio</th></tr></thead>
     <tbody>{rows.map((r:any)=><tr key={r.group}>
@@ -34,7 +40,8 @@ function Performance(){
      <td>{dec(r.roc_auc)}</td><td>{pct(r.denial_recall)}</td><td>{dec(r.calibration_ratio,2)}</td></tr>)}
     </tbody></table></div>
    {gaps.length>0&&<p className="chart-note">Not shown above: {gaps.map((g:any)=>`${g.group} (${num(g.n)} records)`).join(', ')}. These describe gaps in HMDA reporting rather than groups of people, so a difference against them is a data-quality finding, not a fair-lending one.</p>}
-   <p className="chart-note">Calibration ratio near 1.00 means predicted risk matched observed risk for that group. Full fairness measures, including where the model adds disparity, are on the Fairness page.</p>
+   <p className="chart-note"><strong>Model-flagged rate</strong> is how often the score crossed the {''}operating threshold. It sits below the observed rate for every group by construction: with a denial base rate near 9%, only the clearest cases clear the bar. It is a function of where the threshold is set, not a measure of accuracy — compare it with denial recall, not with the observed rate.</p>
+   <p className="chart-note">Full fairness measures, including where the model adds disparity, are on the Fairness page.</p>
   </State>
  </Panel>
 }
@@ -50,6 +57,7 @@ function Headline(){
    <Stat label="Training rows" value={num(d.training_rows?.lightgbm_tuned)} note="2021–2023 applications, every row"/>
   </div>
   <p className="body-copy">{d.headline}</p>
+  <p className="body-copy">Read that in proportion. A ROC-AUC near 0.82 is moderate, not strong: at the operating threshold the model catches roughly half of the applications that were actually denied, so it is a screening and monitoring aid rather than anything that could stand in for underwriting. Public HMDA carries no credit score, assets, reserves or employment history — the variables an underwriter leans on hardest — which bounds how well any model fit to this data can do.</p>
   {d.caveat&&<Notice>{d.caveat}</Notice>}
   <p className="chart-note">{d.target_note}</p></>}
  </State>

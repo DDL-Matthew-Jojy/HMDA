@@ -97,35 +97,6 @@ function Decomposition(){
  </Panel>
 }
 
-function Gate(){
- const compliance=useApi('compliance')
- const d=compliance.data
- return <Panel title="Compliance gate result"
-   subtitle="Run automatically before any promotion. It fails closed: a check it cannot exercise counts as not passed.">
-  <State request={compliance}>
-   {d&&<>
-   {d.findings?.length>0&&<Notice><strong>Open finding.</strong> This model does not currently clear the gate, and that is reported rather than worked around.</Notice>}
-   {(d.passed_criteria||[]).map((c:any)=><div className="compliance-item" key={c.criterion}>
-     <strong><span className="status-dot pass"/>{c.criterion.replace(/_/g,' ')}</strong>
-     <p>{c.detail}</p></div>)}
-   {(d.findings||[]).map((c:any)=><div className="compliance-item" key={c.criterion}>
-     <strong><span className="status-dot fail"/>{c.criterion.replace(/_/g,' ')} — not passed</strong>
-     <p>{c.detail}</p>
-     <p>Tolerance: {typeof c.threshold==='string'?c.threshold:JSON.stringify(c.threshold)}</p></div>)}
-   {(d.not_exercised||[]).map((c:any)=><div className="compliance-item" key={c.criterion}>
-     <strong><span className="status-dot untested"/>{c.criterion.replace(/_/g,' ')} — not exercised in this run</strong>
-     <p>{c.detail}</p>
-     <p>This is an un-run check rather than a detected problem. It can be exercised live from the Classifier page against the deployed endpoint.</p></div>)}
-   {d.limitations&&<><h3>Stated limitations</h3>
-     {Array.isArray(d.limitations)
-       ? <ul className="steps">{d.limitations.map((l:string,i:number)=><li key={i}>{l}</li>)}</ul>
-       : <p className="body-copy">{d.limitations}</p>}</>}
-   <p className="chart-note">Standard: {d.standard}. Evaluated {d.evaluated_at}. Source: <code>{d.source}</code></p>
-   </>}
-  </State>
- </Panel>
-}
-
 export function Fairness(){
- return <><Standard/><Measured/><Decomposition/><Gate/></>
+ return <><Standard/><Measured/><Decomposition/></>
 }
