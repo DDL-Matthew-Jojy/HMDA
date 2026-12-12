@@ -45,6 +45,8 @@ ALIAS_ARCHIVED = 'archived'
 RUN_SUMMARY_ARTIFACT = 'run.json'
 FAIRNESS_ARTIFACT = 'reports/fairness.json'
 MODEL_CARD_ARTIFACT = 'models/model_card.json'
+BIAS_ARTIFACT = 'reports/bias_decomposition.json'
+LEGAL_ARTIFACT = 'reports/legal_compliance.json'
 APPROVAL_ARTIFACT_DIR = 'governance'
 
 # The MLflow tag value limit is 5000 characters; the full criteria blob is
@@ -128,6 +130,11 @@ class Evidence:
     model_card: dict = field(default_factory=dict)
     model_sha256: str = ''
     source: dict = field(default_factory=dict)
+    # The ECOA criteria need the data-vs-model decomposition; without it the
+    # amplification check has nothing to read and fails closed rather than
+    # passing a version nobody checked for prohibited-basis amplification.
+    bias_decomposition: dict = field(default_factory=dict)
+    legal_compliance: dict = field(default_factory=dict)
 
     @classmethod
     def from_registry(cls, client, name, version, download_dir=None):
@@ -154,6 +161,8 @@ class Evidence:
                    run_summary=artifact(RUN_SUMMARY_ARTIFACT),
                    fairness=artifact(FAIRNESS_ARTIFACT),
                    model_card=artifact(MODEL_CARD_ARTIFACT, required=False),
+                   bias_decomposition=artifact(BIAS_ARTIFACT, required=False),
+                   legal_compliance=artifact(LEGAL_ARTIFACT, required=False),
                    model_sha256=tags.get('hmda.model_sha256', ''),
                    source={'git_commit': tags.get('mlflow.source.git.commit', ''),
                            'git_branch': tags.get('mlflow.source.git.branch', ''),
@@ -226,6 +235,7 @@ class PromotionGate:
             *self._performance(evidence),
             self._leakage(evidence),
             *self._fairness(evidence),
+            *self._legal(evidence),
             self._approver(evidence, approver, allow_self_approval),
             self._reason(reason),
         ]
@@ -345,6 +355,33 @@ class PromotionGate:
         return Criterion('group_calibration_ratio', not offenders, observed, [low, high], detail)
 
     # -- the human ----------------------------------------------------------
+    def _legal(self, evidence):
+        """The ECOA / Regulation B criteria, re-derived rather than trusted.
+
+        A logged `legal_compliance.json` says what the training run concluded.
+        This recomputes from the same evidence, so a run cannot certify its own
+        lawfulness - the same reason the leakage criterion is re-derived from the
+        recorded feature list rather than read from a boolean.
+        """
+        from pipeline.legal import ComplianceGate, LegalEvidence
+
+        report = evidence.fairness_report(self.thresholds.model_key)
+        labels = {str(g.get('group')) for axis in (report.get('axes') or {}).values()
+                  for g in (axis.get('groups') or [])}
+        result = ComplianceGate().evaluate(LegalEvidence(
+            features=list(evidence.run_summary.get('features') or []),
+            proxy_probe=report.get('proxy_probe'),
+            decomposition=evidence.bias_decomposition,
+            artifacts={'run.json': evidence.run_summary, 'fairness.json': evidence.fairness,
+                       'model_card.json': evidence.model_card},
+            group_labels=tuple(sorted(labels)),
+            model_key=self.thresholds.model_key,
+            run_id=evidence.run_id))
+        # The behavioural disparate-treatment check needs a live scorer, which the
+        # registry gate does not hold. It is reported by the training run instead;
+        # dropping it here keeps this gate honest about what it actually verified.
+        return [c for c in result.criteria if c.name != 'disparate_treatment_scoring_path']
+
     def _approver(self, evidence, approver, allow_self_approval):
         """Separation of duties: the identity that trained the version cannot sign it off."""
         approver = (approver or '').strip()

@@ -29,6 +29,28 @@ def comparison(name, ratio):
     return {'group': name, 'adverse_impact_ratio': ratio, 'four_fifths_flag': ratio < 0.80}
 
 
+def decomposition(ratio=0.60):
+    """A bias decomposition where the model attenuates every prohibited-basis gap.
+
+    The ECOA criteria read this. Omitting it is not "neutral" - the amplification
+    check fails closed, which is the point: a version nobody checked for
+    prohibited-basis amplification must not promote.
+    """
+    rows = [{'group': 'Black or African American', 'n': 262965, 'data_gap': 0.0981,
+             'model_gap': 0.0981 * ratio, 'amplification': 0.0981 * (ratio - 1),
+             'amplification_ratio': ratio, 'effect': 'model attenuates the data gap'}]
+    return {'axes': {name: {'axis': name, 'reference_group': 'White', 'n': 3246319,
+                            'data_vs_model': rows} for name in PROTECTED_COLUMNS}}
+
+
+def proxy_probe(auc=0.77):
+    """A proxy probe result. Absent, the exposure criterion fails closed."""
+    return {'method': 'one-vs-rest L2 logistic probe on the model feature matrix',
+            'results': [{'axis': 'derived_race', 'group': 'Black or African American',
+                         'probe_roc_auc': auc, 'recoverable': auc >= 0.65,
+                         'train_positives': 262965, 'holdout_positives': 262965}]}
+
+
 def good_evidence(**overrides):
     """A version that should promote: every floor cleared, no policy violation."""
     fairness_axes = {name: axis([group('White', 1.05), group('Black or African American', 0.92)],
@@ -41,7 +63,9 @@ def good_evidence(**overrides):
             'results': {'lightgbm_tuned': {'holdout': {'auc_pr': 0.5271, 'denial_recall': 0.4401,
                                                        'roc_auc': 0.7969}}},
         },
-        'fairness': {'lightgbm_tuned': {'axes': fairness_axes}},
+        'fairness': {'lightgbm_tuned': {'axes': fairness_axes,
+                                        'proxy_probe': proxy_probe()}},
+        'bias_decomposition': decomposition(),
         'model_sha256': 'e' * 64,
     }
     payload.update(overrides)
@@ -194,10 +218,18 @@ def test_approver_comparison_ignores_case_and_surrounding_space():
 
 
 # --- the happy path and the audit record -----------------------------------
-EXPECTED_CRITERIA = {'holdout_auc_pr', 'holdout_denial_recall', 'leakage_policy',
-                     'fairness_axes_present', 'disparate_impact_ratio',
-                     'group_calibration_ratio', 'named_human_approver',
-                     'approval_reason_recorded'}
+# Performance and fairness floors, then the ECOA / Regulation B criteria, then
+# the two a person must supply. `disparate_treatment_scoring_path` is absent on
+# purpose: it needs a live scorer, which the registry gate does not hold, so the
+# training run reports it instead of this gate pretending to have checked it.
+PERFORMANCE_CRITERIA = {'holdout_auc_pr', 'holdout_denial_recall', 'leakage_policy',
+                        'fairness_axes_present', 'disparate_impact_ratio',
+                        'group_calibration_ratio'}
+LEGAL_CRITERIA = {'prohibited_basis_not_a_feature', 'proxy_exposure_documented',
+                  'disparate_impact_amplification', 'no_group_conditional_artifact',
+                  'illegal_remedies_refused'}
+HUMAN_CRITERIA = {'named_human_approver', 'approval_reason_recorded'}
+EXPECTED_CRITERIA = PERFORMANCE_CRITERIA | LEGAL_CRITERIA | HUMAN_CRITERIA
 
 
 def test_gate_passes_with_good_inputs_and_records_every_criterion():
@@ -324,3 +356,44 @@ def test_evidence_refuses_a_version_without_a_run_summary(tmp_path):
     registry = FakeRegistry({'reports/fairness.json': {}})
     with pytest.raises(RuntimeError, match='run.json'):
         Evidence.from_registry(registry, 'hmda-denial-lightgbm', 4, download_dir=tmp_path)
+
+
+# --- the ECOA criteria must actually gate, not merely be reported ----------
+def test_amplification_on_a_prohibited_basis_blocks_promotion():
+    """1.82x on applicant age is the real finding; the gate must refuse it."""
+    evidence = good_evidence(bias_decomposition=decomposition(ratio=1.82))
+    result = PromotionGate().evaluate(evidence, approver='someone_reviewer', reason='x')
+    assert not result.passed
+    assert not by_name(result, 'disparate_impact_amplification').passed
+
+
+def test_missing_decomposition_fails_closed():
+    """No evidence of amplification is not evidence of none."""
+    evidence = good_evidence(bias_decomposition={})
+    result = PromotionGate().evaluate(evidence, approver='someone_reviewer', reason='x')
+    assert not result.passed
+    assert not by_name(result, 'disparate_impact_amplification').passed
+
+
+def test_missing_proxy_probe_fails_closed():
+    fairness = {'lightgbm_tuned': {'axes': {n: axis([group('White', 1.0)], []) 
+                                            for n in PROTECTED_COLUMNS}}}
+    result = PromotionGate().evaluate(good_evidence(fairness=fairness),
+                                      approver='someone_reviewer', reason='x')
+    assert not by_name(result, 'proxy_exposure_documented').passed
+
+
+def test_a_prohibited_basis_in_the_features_blocks_promotion():
+    evidence = good_evidence(run_summary={
+        'features': ['loan_amount', 'applicant_age'],
+        'results': {'lightgbm_tuned': {'holdout': {'auc_pr': 0.56, 'denial_recall': 0.45,
+                                                   'roc_auc': 0.82}}}})
+    result = PromotionGate().evaluate(evidence, approver='someone_reviewer', reason='x')
+    assert not result.passed
+    assert not by_name(result, 'prohibited_basis_not_a_feature').passed
+
+
+def test_registry_gate_does_not_claim_the_behavioural_check():
+    """It has no live scorer, so it must not report that it verified one."""
+    result = PromotionGate().evaluate(good_evidence(), approver='someone_reviewer', reason='x')
+    assert 'disparate_treatment_scoring_path' not in {c.name for c in result.criteria}

@@ -498,6 +498,36 @@ def execute(args):
                 if frame_out is not None and not frame_out.empty:
                     frame_out.to_csv(run_dir / f'reports/bias_{name}_{axis}.csv', index=False)
         glossary_frame().to_csv(run_dir / 'reports/fairness_glossary.csv', index=False)
+
+        # ---------------- ECOA / Regulation B gate ----------------
+        # The fairness reports measure disparity; this decides whether what they
+        # measured is lawful. Without it the amplification finding is reported and
+        # nothing stops the version being promoted on criteria that never look at
+        # a prohibited basis.
+        from pipeline.legal import ComplianceGate, LegalEvidence
+        group_labels = tuple(sorted({str(g['group'])
+                                     for axis in fairness['lightgbm_tuned']['axes'].values()
+                                     for g in (axis.get('groups') or [])}))
+        scoring_rows = min(args.legal_scoring_rows, len(X['holdout']))
+        compliance = ComplianceGate().evaluate(LegalEvidence(
+            features=FEATURES,
+            proxy_probe=fairness['lightgbm_tuned'].get('proxy_probe'),
+            decomposition=decomposition,
+            artifacts={'run.json': manifest, 'fairness.json': fairness,
+                       'bias_decomposition.json': decomposition},
+            score_fn=challenger.score_denial,
+            scoring_features=X['holdout'].head(scoring_rows),
+            demographics=protected['holdout'].head(scoring_rows),
+            group_labels=group_labels, model_key='lightgbm_tuned',
+            run_id=os.getenv('DOMINO_RUN_ID', ''), source=str(run_dir)))
+        (run_dir / 'reports/legal_compliance.json').write_text(
+            json.dumps(compliance.to_dict(), indent=2, default=str))
+        manifest['legal_compliance'] = {
+            'decision': 'pass' if compliance.passed else 'fail',
+            'failed_criteria': [c.name for c in compliance.failures]}
+        print('[hmda-v2] ECOA gate: '
+              + ('PASS' if compliance.passed else
+                 'FAIL on ' + ', '.join(c.name for c in compliance.failures)), flush=True)
         manifest['bias_headline'] = bias_headline(decomposition, 'derived_race')
         print('[hmda-v2] ' + str(manifest['bias_headline'])[:300], flush=True)
         summary = summary_table(fairness['lightgbm_tuned'])
@@ -573,6 +603,7 @@ def execute(args):
                              'reports/interpretation.json', 'reports/interpretation.txt',
                              'reports/bias_decomposition.json', 'reports/fairness_glossary.csv',
                              'reports/model_selection.json', 'reports/model_selection.md',
+                             'reports/legal_compliance.json',
                              'models/model_card.json']:
                 mlflow.log_artifact(str(run_dir / relative), artifact_path=str(Path(relative).parent))
             for plot in sorted((run_dir / 'plots').glob('*.png')):
@@ -661,6 +692,9 @@ def parser():
                    help='Skip Platt scaling; raw class-weighted scores stay uncalibrated')
     p.add_argument('--linear-trials', type=int, default=12,
                    help='Optuna trials per regularised-logistic family')
+    p.add_argument('--legal-scoring-rows', type=int, default=500,
+                   help='Rows re-scored with demographics attached to prove the scoring path is '
+                        'not group-conditional; 500 is ample for a behavioural check')
     p.add_argument('--linear-max-rows', type=int, default=2_000_000,
                    help='Cap on rows the linear family is refitted on. One-hot state_code makes '
                         'the design matrix dense, so 12.2M rows is ~7.8 GB per fit')
