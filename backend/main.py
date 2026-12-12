@@ -119,6 +119,10 @@ def create_app(service=None, reports=None):
                           'model. They label rows for monitoring; they are not model inputs.')
         return report
 
+    @app.get('/api/capacity')
+    def capacity():
+        return rep.capacity()
+
     # Classifier ----------------------------------------------------------
     @app.get('/api/classifier/options')
     def classifier_opts():

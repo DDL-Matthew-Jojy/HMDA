@@ -225,3 +225,15 @@ def test_every_fairness_page_field_survives_the_real_artifacts():
     assert isinstance(compliance['limitations'], (str, list))
     for axis in ['derived_race', 'applicant_age', 'derived_sex', 'derived_ethnicity']:
         assert isinstance(live.bias(axis)['rows'], list)
+
+
+def test_capacity_reports_lift_over_random(client, reports):
+    (reports.dir / 'interpretation.json').write_text(json.dumps({
+        'threshold': {'threshold': 0.28, 'selected': {'denial_recall': 0.455}},
+        'review_capacity': {'population': 3246319, 'denials': 287784, 'prevalence': 0.0886,
+                            'rows': [{'capacity': 0.01, 'reviews': 32463, 'capture_rate': 0.111,
+                                      'queue_precision': 0.988, 'lift_vs_random': 11.14}]}}))
+    reports.__dict__.pop('interpretation', None)
+    body = client.get('/api/capacity').json()
+    assert body['rows'][0]['lift_vs_random'] == 11.14
+    assert body['threshold'] == 0.28

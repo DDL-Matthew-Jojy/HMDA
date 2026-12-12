@@ -236,6 +236,25 @@ class Reports:
             'source': str(self.dir),
         }
 
+    def capacity(self):
+        """Capture rate and lift at realistic review capacities.
+
+        The fairest read of a screening model is not its AUC but what it finds
+        when a team can only review a small share of files. At 1% capacity this
+        model returns ~11x more real denials than random sampling, which is the
+        number a reviewer cares about and the one AUC hides.
+        """
+        interpretation = self.interpretation
+        capacity = interpretation.get('review_capacity', {})
+        rows = capacity.get('rows', [])
+        return {'population': capacity.get('population'),
+                'denials': capacity.get('denials'),
+                'prevalence': capacity.get('prevalence'),
+                'rows': rows,
+                'threshold': (interpretation.get('threshold') or {}).get('threshold'),
+                'selected': (interpretation.get('threshold') or {}).get('selected', {}),
+                'source': str(self.path('interpretation.json'))}
+
     def compliance(self):
         """Compliance gate result, separating findings from checks that never ran.
 

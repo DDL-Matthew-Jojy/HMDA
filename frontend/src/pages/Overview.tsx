@@ -63,6 +63,37 @@ function Headline(){
  </State>
 }
 
+/** AUC answers "how well does it rank?"; a reviewer asks "what do I find if I
+ *  can only look at 1% of files?". That is the number worth leading with. */
+function Capacity(){
+ const capacity=useApi('capacity')
+ const d=capacity.data
+ const top=(d?.rows||[])[0]
+ return <Panel title="What the model is actually useful for"
+   subtitle="Capture and precision at realistic review capacities, against random sampling.">
+  <State request={capacity}>
+   {d&&<>
+   <p className="body-copy">No team reviews every file. The honest test of a screening model is what it surfaces when you can review only a small share — and here the ranking is doing real work even though the headline AUC is moderate.</p>
+   {top&&<div className="stats">
+     <Stat label="Review capacity" value={`${Math.round(top.capacity*100)}%`} note={`${num(top.reviews)} of ${num(d.population)} applications`}/>
+     <Stat label="Of those flagged, truly denied" value={pct(top.queue_precision,1)} note="Queue precision at that cut"/>
+     <Stat label="Better than random" value={`${dec(top.lift_vs_random,1)}×`} note="Denials found versus sampling at random"/>
+     <Stat label="Denial base rate" value={pct(d.prevalence)} note={`${num(d.denials)} denials in the holdout`}/>
+   </div>}
+   <div className="table-wrap"><table>
+    <thead><tr><th>If you can review…</th><th>Files</th><th>Share of all denials found</th><th>Of those reviewed, truly denied</th><th>Versus random</th></tr></thead>
+    <tbody>{(d.rows||[]).map((r:any)=><tr key={r.capacity}>
+     <td><strong>{Math.round(r.capacity*100)}% of applications</strong></td>
+     <td>{num(r.reviews)}</td><td>{pct(r.capture_rate,1)}</td>
+     <td>{pct(r.queue_precision,1)}</td><td>{dec(r.lift_vs_random,1)}×</td></tr>)}
+    </tbody></table></div>
+   <p className="chart-note">Read the first row as: reviewing the 1% of applications the model scores highest returns a queue that is {top?pct(top.queue_precision,1):'—'} genuine denials, about {top?dec(top.lift_vs_random,1):'—'}× what random sampling of the same size would find. Precision falls as the queue grows, which is the trade-off to decide deliberately rather than inherit from a default.</p>
+   <p className="chart-note">The operating threshold of {d.threshold} was chosen on the 2024 validation split by maximising denial F1 — which weights a missed denial and a wasted review equally. That is a business dial, not a property of the model; a different cost ratio should move it.</p>
+   </>}
+  </State>
+ </Panel>
+}
+
 function ModelDetail(){
  const detail=useApi('model/detail')
  const d=detail.data
@@ -96,5 +127,5 @@ function ModelDetail(){
 }
 
 export function Overview(){
- return <><Headline/><Performance/><ModelDetail/></>
+ return <><Headline/><Capacity/><Performance/><ModelDetail/></>
 }
