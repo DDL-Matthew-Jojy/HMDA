@@ -58,8 +58,8 @@ function Headline(){
 function ModelDetail(){
  const detail=useApi('model/detail')
  const d=detail.data
- const leaky=Object.entries(d?.excluded_leaky_fields||{})
- const protectedFields=Object.entries(d?.excluded_protected_attributes||{})
+ const leaky=Object.keys(d?.excluded_leaky_fields||{})
+ const protectedFields:string[]=d?.excluded_protected_attributes||[]
  return <Panel title="The model: LightGBM, Optuna-tuned, Platt-calibrated"
    subtitle="Gradient-boosted decision trees, searched with Optuna and calibrated so the score reads as a probability.">
   <State request={detail}>
@@ -70,7 +70,7 @@ function ModelDetail(){
     <div><h3>Inputs ({d.features?.length||0})</h3>
      <p className="chart-note">{(d.features||[]).join(', ')}</p></div>
     <div><h3>Held out by policy</h3>
-     <p className="chart-note"><strong>Prohibited bases ({protectedFields.length}):</strong> {protectedFields.map(([k])=>k).join(', ')||'—'} — excluded from training and refused at the scoring endpoint.</p>
+     <p className="chart-note"><strong>Prohibited bases ({protectedFields.length}):</strong> {protectedFields.join(', ')||'—'} — excluded from training and refused at the scoring endpoint.</p>
      <p className="chart-note"><strong>Leaky fields ({leaky.length}):</strong> fields only knowable after the decision, such as denial reason and rate spread. Including them would inflate accuracy and teach the model nothing.</p></div>
    </div>
    <h3>What moves the score</h3>
@@ -78,9 +78,9 @@ function ModelDetail(){
      horizontal height={380} series={[{key:'mean_abs_shap',name:'Mean |SHAP| (log-odds)',color:blue}]}/>
    <p className="chart-note">Mean absolute SHAP value: how much each input moves the score on average, regardless of direction. Debt-to-income and loan-to-value dominate — the two ratios an underwriter would look at first.</p>
    {d.split&&<><h3>Split</h3><dl>
-     <dt>Train</dt><dd>{d.split.train_years?.join(', ')||d.split.train||'2021–2023'}</dd>
-     <dt>Validate</dt><dd>{d.split.validation_years?.join(', ')||d.split.validation||'2024'}</dd>
-     <dt>Holdout</dt><dd>{d.split.holdout_years?.join(', ')||d.split.holdout||'2025'}</dd>
+     <dt>Train</dt><dd>{(d.split.train||[]).join(', ')||'—'}</dd>
+     <dt>Validate</dt><dd>{(d.split.validation||[]).join(', ')||'—'}</dd>
+     <dt>Holdout</dt><dd>{(d.split.holdout||[]).join(', ')||'—'}</dd>
    </dl><p className="chart-note">Split by year, not at random: the model is tested on applications from a year it never saw, which is how it would be used.</p></>}
    </>}
   </State>

@@ -173,3 +173,55 @@ def test_disclosure_states_what_leaves_the_deployment(client, monkeypatch):
     monkeypatch.setenv('HMDA_LLM_PROVIDER', 'openai')
     external = client.get('/api/analyst/disclosure').json()
     assert external['provider'] == 'openai' and external['leaves_domino'] is True
+
+
+# Shape regressions -----------------------------------------------------
+# The Fairness page went blank in production because `limitations` is a string
+# in the real artifact while the UI assumed a list: `"str".length > 0` is true,
+# then `.map` throws and React unmounts the whole tree. These pin the contract
+# the pages rely on so a shape change fails here instead of on screen.
+
+def test_limitations_may_be_a_string_or_a_list(client, reports):
+    (reports.dir / 'legal_compliance.json').write_text(json.dumps(
+        {'standard': 'ECOA', 'decision': 'fail', 'criteria': [], 'limitations': 'one long sentence'}))
+    reports.__dict__.pop('legal', None)
+    assert client.get('/api/compliance').json()['limitations'] == 'one long sentence'
+
+
+def test_protected_attributes_are_always_a_list_of_names(reports):
+    card = json.loads((reports.dir / 'model_card.json').read_text())
+
+    card['excluded_protected_attributes'] = ['derived_race', 'applicant_age']
+    (reports.dir / 'model_card.json').write_text(json.dumps(card))
+    reports.__dict__.pop('card', None)
+    assert reports.model_detail()['excluded_protected_attributes'] == ['derived_race', 'applicant_age']
+
+    card['excluded_protected_attributes'] = {'derived_race': 'prohibited', 'applicant_age': 'prohibited'}
+    (reports.dir / 'model_card.json').write_text(json.dumps(card))
+    reports.__dict__.pop('card', None)
+    # A mapping must yield names, never keys the UI would print as indices.
+    assert reports.model_detail()['excluded_protected_attributes'] == ['applicant_age', 'derived_race']
+
+
+def test_split_years_are_always_lists(reports):
+    (reports.dir / 'run.json').write_text(json.dumps(
+        {'split': {'train': [2021, 2022], 'validation': 2024, 'holdout': 2025}}))
+    reports.__dict__.pop('run', None)
+    assert reports.model_detail()['split'] == {
+        'train': [2021, 2022], 'validation': [2024], 'holdout': [2025]}
+
+
+def test_every_fairness_page_field_survives_the_real_artifacts():
+    """Exercise the production artifacts, not fixtures, if they are mounted."""
+    from backend.reports_v2 import Reports as Live
+    live = Live()
+    if any(v != 'ready' for v in live.available().values()):
+        pytest.skip('production reports not mounted')
+    detail = live.model_detail()
+    assert isinstance(detail['excluded_protected_attributes'], list)
+    assert all(isinstance(name, str) for name in detail['excluded_protected_attributes'])
+    assert all(isinstance(years, list) for years in detail['split'].values())
+    compliance = live.compliance()
+    assert isinstance(compliance['limitations'], (str, list))
+    for axis in ['derived_race', 'applicant_age', 'derived_sex', 'derived_ethnicity']:
+        assert isinstance(live.bias(axis)['rows'], list)

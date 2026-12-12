@@ -74,6 +74,33 @@ def _flag(value):
     return str(value).strip().lower() in ('true', '1', 'yes')
 
 
+def _names(value):
+    """Field names as a list, whether the artifact stored a list or a mapping.
+
+    model_card has carried both shapes. Leaving the choice to the browser meant
+    Object.keys() on a list rendered array indices - "0, 1, 2, 3" - in place of
+    the field names, so the shape is settled here instead.
+    """
+    if isinstance(value, dict):
+        return sorted(value)
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value]
+    return []
+
+
+def _split(value):
+    """Each split entry as a list of years, so the UI can always join them."""
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for key, years in value.items():
+        if isinstance(years, (list, tuple)):
+            out[key] = [int(y) for y in years]
+        elif years is not None:
+            out[key] = [int(years)]
+    return out
+
+
 class Reports:
     def __init__(self, directory=None):
         self.dir = Path(directory) if directory else resolve_report_dir()
@@ -199,8 +226,8 @@ class Reports:
             'numeric_features': card.get('numeric_features', []),
             'categorical_features': card.get('categorical_features', []),
             'excluded_leaky_fields': card.get('excluded_leaky_fields', {}),
-            'excluded_protected_attributes': card.get('excluded_protected_attributes', {}),
-            'split': run.get('split'),
+            'excluded_protected_attributes': _names(card.get('excluded_protected_attributes')),
+            'split': _split(run.get('split')),
             'leakage_policy': run.get('leakage_policy'),
             'selection': selection,
             'git': run.get('git'),

@@ -8,7 +8,7 @@ const blue='#1c598f', slate='#8eafd0'
  *  reports what the measurement found anyway, including where it fell short. */
 function Standard(){
  const detail=useApi('model/detail')
- const fields=Object.keys(detail.data?.excluded_protected_attributes||{})
+ const fields:string[]=detail.data?.excluded_protected_attributes||[]
  return <Panel title="What this model is not allowed to do"
    subtitle="Equal Credit Opportunity Act and Regulation B, 12 CFR 1002">
   <p className="body-copy">Race, ethnicity, sex and age are <strong>prohibited bases</strong> under 12 CFR 1002.2(z). The model does not train on them, score on them, or receive them at request time. There is no setting that turns this on.</p>
@@ -116,8 +116,10 @@ function Gate(){
      <strong><span className="status-dot untested"/>{c.criterion.replace(/_/g,' ')} — not exercised in this run</strong>
      <p>{c.detail}</p>
      <p>This is an un-run check rather than a detected problem. It can be exercised live from the Classifier page against the deployed endpoint.</p></div>)}
-   {d.limitations?.length>0&&<><h3>Stated limitations</h3>
-     <ul className="steps">{d.limitations.map((l:string,i:number)=><li key={i}>{l}</li>)}</ul></>}
+   {d.limitations&&<><h3>Stated limitations</h3>
+     {Array.isArray(d.limitations)
+       ? <ul className="steps">{d.limitations.map((l:string,i:number)=><li key={i}>{l}</li>)}</ul>
+       : <p className="body-copy">{d.limitations}</p>}</>}
    <p className="chart-note">Standard: {d.standard}. Evaluated {d.evaluated_at}. Source: <code>{d.source}</code></p>
    </>}
   </State>
