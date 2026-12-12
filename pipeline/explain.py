@@ -141,7 +141,7 @@ def _shap_plots(shap, values, sample, expected, ranking, output_dir):
 # ---------------------------------------------------------------------------
 # Logistic regression
 # ---------------------------------------------------------------------------
-def logistic_coefficients(model, X, y):
+def logistic_coefficients(model, X, y, block_rows=500_000):
     """Coefficients with odds ratios and Wald intervals.
 
     Standard errors come from the inverse Hessian of the *same* penalised,
@@ -150,23 +150,39 @@ def logistic_coefficients(model, X, y):
     shrinkage. They are reported to rank reliability, not for formal inference.
     """
     preprocess, classifier = model.named_steps['preprocess'], model.named_steps['classifier']
-    design = np.asarray(preprocess.transform(X), dtype=float)
     names = list(preprocess.get_feature_names_out())
     y = np.asarray(y, dtype=int)
 
     coefficients = classifier.coef_.ravel()
     intercept = float(classifier.intercept_[0])
+    beta = np.concatenate([[intercept], coefficients])
 
-    weights = np.ones(len(y), dtype=float)
+    per_class = None
     if classifier.class_weight == 'balanced':
         counts = np.bincount(y, minlength=2)
         per_class = len(y) / (2 * np.maximum(counts, 1))
-        weights = per_class[y]
 
-    augmented = np.column_stack([np.ones(len(design)), design])
-    probability = 1.0 / (1.0 + np.exp(-(augmented @ np.concatenate([[intercept], coefficients]))))
-    variance = weights * probability * (1 - probability)
-    hessian = augmented.T @ (augmented * variance[:, None])
+    # The Hessian is accumulated in row blocks rather than built from one dense
+    # design matrix. One-hot state_code gives ~80 columns, so 12.2M training rows
+    # is 7.8 GB for the design, another copy for `column_stack` and a third for
+    # the variance-weighted product - 23 GB, which is what killed the full-cohort
+    # run at 17.4 GB. Blocking gives the identical matrix at bounded cost, so the
+    # standard errors are the full-sample ones, not a sampled approximation.
+    width = len(coefficients) + 1
+    hessian = np.zeros((width, width), dtype=float)
+    for start in range(0, len(y), block_rows):
+        stop = min(start + block_rows, len(y))
+        block = np.asarray(preprocess.transform(X.iloc[start:stop]), dtype=float)
+        augmented = np.empty((len(block), width), dtype=float)
+        augmented[:, 0] = 1.0
+        augmented[:, 1:] = block
+        del block
+        probability = 1.0 / (1.0 + np.exp(-(augmented @ beta)))
+        variance = probability * (1 - probability)
+        if per_class is not None:
+            variance *= per_class[y[start:stop]]
+        hessian += augmented.T @ (augmented * variance[:, None])
+        del augmented, probability, variance
     # Only add the ridge term when a penalty was actually fitted; an unpenalised or
     # L1 fit would otherwise get standard errors for a model nobody estimated.
     if getattr(classifier, 'penalty', None) == 'l2':

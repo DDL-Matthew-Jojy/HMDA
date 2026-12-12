@@ -193,3 +193,30 @@ def test_read_split_frame_preserves_values(tmp_path):
     assert list(frame.state_code.astype(str)) == ['GA', 'TX', 'GA']
     assert list(frame.loan_amount) == [1.5, 2.25, 3.125]
     assert list(frame.denied) == [0, 1, 1]
+
+
+def test_blocked_hessian_matches_single_shot():
+    """Blocking the coefficient Hessian must not change the standard errors.
+
+    The single-shot path built three full-size dense copies and died at 17.4 GB
+    on the 12.2M-row cohort; blocking is the fix, so it has to be exact.
+    """
+    from pipeline.explain import logistic_coefficients
+    from pipeline.models import build_logistic_regression
+    import pandas as pd
+    from pipeline.config import CATEGORICAL_FEATURES, MODEL_NUMERIC
+
+    rng = np.random.default_rng(0)
+    rows = 3000
+    frame = pd.DataFrame({c: rng.normal(size=rows) for c in MODEL_NUMERIC})
+    for c in CATEGORICAL_FEATURES:
+        frame[c] = rng.choice(['a', 'b', 'c'], rows)
+    y = rng.binomial(1, 0.2, rows)
+    model = build_logistic_regression(max_iter=200).fit(frame, y)
+
+    one = logistic_coefficients(model, frame, y, block_rows=10 ** 9)
+    many = logistic_coefficients(model, frame, y, block_rows=251)
+    a = np.array([t['std_error'] if t['std_error'] is not None else np.nan for t in one['terms']])
+    b = np.array([t['std_error'] if t['std_error'] is not None else np.nan for t in many['terms']])
+    assert np.allclose(a, b, rtol=0, atol=1e-9, equal_nan=True)
+    assert [t['term'] for t in one['terms']] == [t['term'] for t in many['terms']]
