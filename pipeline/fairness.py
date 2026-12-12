@@ -501,7 +501,30 @@ def _bootstrap_air(labels, score, threshold, reference_group, comparisons, seed,
     return out
 
 
-def proxy_probe(X_train, protected_train, X_holdout, protected_holdout, seed=SEED, min_group=500):
+def _probe_sample(labels, cap, seed):
+    """Indices for a balanced draw: up to cap/2 positives and as many negatives.
+
+    The probe is a diagnostic, and ROC-AUC is rank-based, so balancing the draw
+    does not bias it - it makes the estimate *better* for a rare group, which is
+    where the probe matters most. Training on every row does bias one thing:
+    memory. One-hot `state_code` makes the design dense, so 12.2M training rows
+    is 7.8 GB per fit and the probe fits once per group.
+    """
+    positives = np.flatnonzero(labels == 1)
+    negatives = np.flatnonzero(labels == 0)
+    if cap is None or len(labels) <= cap:
+        return np.arange(len(labels))
+    rng = np.random.default_rng(seed)
+    take_positive = min(len(positives), max(cap // 2, 1))
+    take_negative = min(len(negatives), cap - take_positive)
+    chosen = np.concatenate([rng.choice(positives, take_positive, replace=False),
+                             rng.choice(negatives, take_negative, replace=False)])
+    chosen.sort()
+    return chosen
+
+
+def proxy_probe(X_train, protected_train, X_holdout, protected_holdout, seed=SEED,
+                min_group=500, max_train_rows=200_000, max_score_rows=500_000):
     """How well do the model's own features predict each protected group?
 
     The denial model never sees race, ethnicity, sex or age. That prevents direct
@@ -522,17 +545,26 @@ def proxy_probe(X_train, protected_train, X_holdout, protected_holdout, seed=SEE
         for group in sorted(set(train_labels.unique()) & set(holdout_labels.unique())):
             if _is_unavailable(group):
                 continue
-            y_train = train_labels.eq(group).astype(int)
-            y_holdout = holdout_labels.eq(group).astype(int)
+            y_train = train_labels.eq(group).astype(int).to_numpy()
+            y_holdout = holdout_labels.eq(group).astype(int).to_numpy()
             if y_train.sum() < min_group or y_holdout.sum() < 50:
                 continue
+            fit_index = _probe_sample(y_train, max_train_rows, seed)
+            score_index = _probe_sample(y_holdout, max_score_rows, seed)
             probe = build_logistic_regression(seed=seed, max_iter=1000)
-            probe.fit(X_train, y_train)
-            auc = float(roc_auc_score(y_holdout, probe.predict_proba(X_holdout)[:, 1]))
+            probe.fit(X_train.iloc[fit_index], y_train[fit_index])
+            scored = probe.predict_proba(X_holdout.iloc[score_index])[:, 1]
+            auc = float(roc_auc_score(y_holdout[score_index], scored))
             results.append({'axis': column, 'group': group, 'train_positives': int(y_train.sum()),
                             'holdout_positives': int(y_holdout.sum()), 'probe_roc_auc': auc,
-                            'recoverable': bool(auc >= 0.65)})
-    return {'method': ('one-vs-rest L2 logistic probe trained on the exact model feature matrix, '
+                            'recoverable': bool(auc >= 0.65),
+                            'probe_fit_rows': int(len(fit_index)),
+                            'probe_scored_rows': int(len(score_index))})
+    describe = lambda cap: f'{cap:,}' if cap else 'all'
+    return {'sampling': (f'balanced draw of at most {describe(max_train_rows)} rows to fit and '
+                         f'{describe(max_score_rows)} to score; ROC-AUC is rank-based so the '
+                         'balance does not bias it. Every row is used when a group already fits.'),
+            'method': ('one-vs-rest L2 logistic probe trained on the exact model feature matrix, '
                        'scored on the 2025 holdout'),
             'interpretation': ('0.5 = the features carry no information about group membership; '
                                'values well above 0.5 mean the attribute is partially recoverable '
