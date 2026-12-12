@@ -4,8 +4,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 if [[ -d .venv/bin ]]; then export PATH="$PWD/.venv/bin:$PATH"; fi
 PYTHON="${HMDA_PYTHON:-python}"
 
-# Published v2 artifacts, mounted from the Domino Dataset.
-export HMDA_REPORT_V2_DIR="${HMDA_REPORT_V2_DIR:-/mnt/data/HMDA-Loan-Analysis/reports-v2}"
+# Published v2 artifacts, mounted from the Domino Dataset. Left unset on
+# purpose: backend.reports_v2 probes the known Dataset mount points, which
+# differ between an App and a Workspace. Set it to override.
 # The registered LightGBM model served as a Domino Model API. The Classifier
 # page calls this; there is no local model and no fallback.
 export HMDA_MODEL_API_ID="${HMDA_MODEL_API_ID:-6b177804974c7f6cdf69e37a}"
@@ -29,6 +30,6 @@ if [[ ! -f frontend/dist/index.html || "${HMDA_BUILD_FRONTEND:-0}" == 1 ]]; then
 fi
 
 echo "Starting HMDA Mortgage Intelligence on 0.0.0.0:$APP_LISTEN_PORT"
-echo "Reports: $HMDA_REPORT_V2_DIR"
+echo "Reports: ${HMDA_REPORT_V2_DIR:-auto-detected from Dataset mounts}"
 echo "Model API: ${HMDA_MODEL_API_ID:-unset}"
 exec "$PYTHON" -m uvicorn backend.main:app --host 0.0.0.0 --port "$APP_LISTEN_PORT"

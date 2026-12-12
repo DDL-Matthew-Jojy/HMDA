@@ -14,8 +14,30 @@ from pathlib import Path
 
 from backend.data_service import DataUnavailable
 
-REPORT_DIR = Path(os.getenv('HMDA_REPORT_V2_DIR',
-                            '/mnt/data/HMDA-Loan-Analysis/reports-v2'))
+# Domino mounts a Dataset at a different path in an App than in a Workspace,
+# so resolve rather than hard-code. An explicit HMDA_REPORT_V2_DIR always wins;
+# otherwise the first candidate that actually holds the reports is used, and if
+# none does the first is kept so the error names a concrete path.
+MOUNT_CANDIDATES = (
+    '/mnt/data/HMDA-Loan-Analysis/reports-v2',
+    '/domino/datasets/local/HMDA-Loan-Analysis/reports-v2',
+    '/domino/datasets/HMDA-Loan-Analysis/reports-v2',
+    '/mnt/HMDA-Loan-Analysis/reports-v2',
+)
+MARKER = 'model_comparison.json'
+
+
+def resolve_report_dir():
+    configured = os.getenv('HMDA_REPORT_V2_DIR', '').strip()
+    if configured:
+        return Path(configured)
+    for candidate in MOUNT_CANDIDATES:
+        if (Path(candidate) / MARKER).is_file():
+            return Path(candidate)
+    return Path(MOUNT_CANDIDATES[0])
+
+
+REPORT_DIR = resolve_report_dir()
 
 DIMENSIONS = {
     'derived_race': 'Race',
@@ -54,7 +76,7 @@ def _flag(value):
 
 class Reports:
     def __init__(self, directory=None):
-        self.dir = Path(directory or REPORT_DIR)
+        self.dir = Path(directory) if directory else resolve_report_dir()
 
     def path(self, name):
         return self.dir / name
