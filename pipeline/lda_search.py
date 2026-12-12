@@ -606,6 +606,10 @@ def render(result):
 def parser():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--splits-dir', default=None,
+                   help='Pre-built train/validation/holdout parquet from jobs/build_clean_splits.py')
+    p.add_argument('--max-train-rows', type=int, default=2_000_000,
+                   help='Stratified cap on training rows per candidate; the holdout is never capped')
     p.add_argument('--data-dir', default=None, help='Directory holding hmda_<year>.parquet')
     p.add_argument('--output', default=None, help='Directory for lda_search.json / .csv / .txt')
     p.add_argument('--model-card', default=None,
@@ -623,11 +627,28 @@ def parser():
 def main(argv=None):
     from pipeline.train import resolve_data_dir
 
+    from pipeline.train import M_sample_index, load_splits
+
     args = parser().parse_args(argv)
-    data_dir = resolve_data_dir(args.data_dir)
-    print(f'[lda] cohort: {data_dir}', flush=True)
-    frame, _ = clean_all(data_dir)
-    parts = split(frame, TRAIN_YEARS, VALIDATION_YEAR, HOLDOUT_YEAR)
+    if args.splits_dir:
+        parts, _ = load_splits(args.splits_dir)
+        print(f'[lda] splits: {args.splits_dir} ('
+              + ', '.join(f'{k} {len(v):,}' for k, v in parts.items()) + ')', flush=True)
+    else:
+        data_dir = resolve_data_dir(args.data_dir)
+        print(f'[lda] cohort: {data_dir}', flush=True)
+        frame, _ = clean_all(data_dir)
+        parts = split(frame, TRAIN_YEARS, VALIDATION_YEAR, HOLDOUT_YEAR)
+
+    # Ten candidates are fitted, so the training split is paid for ten times.
+    # The search compares candidates against each other on the same rows, which
+    # a stratified cap preserves; the holdout is never capped, so every reported
+    # disparity figure is measured on the full cohort.
+    if args.max_train_rows and len(parts['train']) > args.max_train_rows:
+        index = M_sample_index(parts['train']['denied'].to_numpy(), args.max_train_rows, args.seed)
+        parts = dict(parts, train=parts['train'].iloc[index].reset_index(drop=True))
+        print(f'[lda] training capped to {len(parts["train"]):,} rows for the candidate search '
+              f'(holdout left whole at {len(parts["holdout"]):,})', flush=True)
     base_params = {}
     if args.model_card:
         base_params = json.loads(Path(args.model_card).read_text()).get('hyperparameters', {}) or {}
