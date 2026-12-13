@@ -98,5 +98,5 @@ function Decomposition(){
 }
 
 export function Fairness(){
- return <><Standard/><Measured/><Decomposition/></>
+ return <><Measured/><Decomposition/><Standard/></>
 }

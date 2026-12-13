@@ -6,6 +6,31 @@ import os
 _TRACE_ACTIVE = ContextVar('hmda_trace_active', default=False)
 
 
+EXPERIMENT = os.getenv('HMDA_TRACE_EXPERIMENT', 'HMDA Analyst Agent')
+_experiment_ready = False
+
+
+def ensure_experiment():
+    """Point tracing at a named experiment, creating it if absent.
+
+    Without this the SDK emits spans against experiment 0, whose artifact
+    location does not accept them, and every trace is dropped with a 404 that
+    only shows up as a warning - tracing looks enabled while recording nothing.
+    """
+    global _experiment_ready
+    if _experiment_ready:
+        return True
+    try:
+        import mlflow
+        if mlflow.get_experiment_by_name(EXPERIMENT) is None:
+            mlflow.create_experiment(EXPERIMENT)
+        mlflow.set_experiment(EXPERIMENT)
+        _experiment_ready = True
+    except Exception:
+        return False
+    return True
+
+
 def _load_add_tracing():
     from domino.agents.tracing import add_tracing
     return add_tracing
@@ -16,29 +41,28 @@ def _start_span(name, span_type):
     return mlflow.start_span(name=name, span_type=span_type)
 
 
-def artifact_references(tool, year=None):
-    if tool in {'overview', 'trends'}:
-        years = [year] if year is not None else range(2021, 2026)
-        return [f'hmda_{value}.parquet' for value in years]
-    if tool == 'fairness':
-        return ['hmda_2025.parquet', 'gradient_boosting_fairness_audit_2025.csv']
-    if tool == 'model':
-        return ['hmda_2025.parquet', 'gradient_boosting_metrics.json',
-                'gradient_boosting_evaluation_2025.json']
-    if tool == 'definitions':
-        return ['backend/analyst.py']
-    return []
+def artifact_references(tool, dimension=None):
+    """Published artifacts each tool reads, recorded on the span for lineage."""
+    axis = dimension or 'derived_race'
+    return {
+        'performance': ['model_comparison.json', 'model_selection.json'],
+        'group_performance': [f'fairness_{axis}.csv', 'fairness_summary.csv'],
+        'bias': ['bias_decomposition.json', f'bias_data_vs_model_{axis}.csv'],
+        'capacity': ['interpretation.json'],
+        'compliance': ['legal_compliance.json'],
+        'definitions': ['fairness_glossary.csv'],
+    }.get(tool, [])
 
 
 def _trace_output(result):
     citations = []
     for evidence in result.get('evidence') or []:
         tool = evidence.get('tool') or {}
-        name, year = tool.get('name'), tool.get('year')
+        name, dimension = tool.get('name'), tool.get('dimension')
         citations.append({
             'evidence_id': evidence.get('id'),
             'tool': name,
-            'artifacts': evidence.get('artifacts') or artifact_references(name, year),
+            'artifacts': evidence.get('artifacts') or artifact_references(name, dimension),
         })
     return {
         'status': result.get('status'),
@@ -56,6 +80,7 @@ def trace_agent_call(execute):
     except Exception:
         return execute()
 
+    ensure_experiment()
     state = {}
 
     def traced_entry():

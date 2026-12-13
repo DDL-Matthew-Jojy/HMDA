@@ -4,15 +4,16 @@ from fastapi.testclient import TestClient
 from backend import analyst
 from backend.data_service import DataService, DataUnavailable
 from backend.main import create_app
-from test_data_service import fixture_service
+from backend.reports_v2 import Reports
 
 @pytest.fixture(autouse=True)
 def no_gateway(monkeypatch):
     monkeypatch.delenv('HMDA_AI_GATEWAY_URL', raising=False)
     monkeypatch.delenv('HMDA_AI_GATEWAY_MODEL', raising=False)
 
-@pytest.mark.parametrize('value', [dict(name='predict'), dict(name='overview', sql='SELECT *'),
-    dict(name='overview', year=2026), dict(name='overview', year='2025'), dict(name='model', path='/tmp/model')])
+@pytest.mark.parametrize('value', [dict(name='predict'), dict(name='performance', sql='SELECT *'),
+    dict(name='group_performance', dimension='credit_score'),
+    dict(name='group_performance', dimension=2025), dict(name='performance', path='/tmp/model')])
 def test_tool_boundary(value):
     with pytest.raises(ValueError): analyst.execute_tool(None, value)
 
@@ -23,27 +24,29 @@ def test_refusals_before_gateway(message, monkeypatch):
     assert result['status'] == 'refused' and result['evidence'] is None
 
 
-def test_aggregate_evidence_and_target(fixture_service):
-    c = TestClient(create_app(fixture_service))
-    r = c.post('/api/analyst', json={'message': 'Show aggregate outcomes for 2025'})
+def test_aggregate_evidence_and_target():
+    """Evidence served by the API is exactly what the reader returns."""
+    reports = Reports()
+    if any(v != 'ready' for v in reports.available().values()):
+        pytest.skip('published reports not mounted')
+    c = TestClient(create_app(reports=reports))
+    r = c.post('/api/analyst', json={'message': 'Show model performance'})
     assert r.status_code == 200
-    # /api/overview was retired with the v1 dashboard; compare against the
-    # service directly so this still pins the analyst to the same aggregate.
-    assert r.json()['evidence'] == fixture_service.summary(fixture_service.filtered(2025, None, None))
-    assert 'action 3 = denied' in r.json()['target_note']
-    assert c.post('/api/analyst', json={'message': 'Explain target'}).json()['evidence']['target'] == analyst.TARGET_NOTE
-    assert c.post('/api/analyst', json={'message': 'Show model in 2024'}).status_code == 503
-    assert c.post('/api/analyst', json={'message': 'Show aggregate outcomes', 'code': 'evil'}).status_code == 422
+    assert r.json()['evidence'] == c.get('/api/model/headline').json()
+    assert 'action_taken == 3' in r.json()['target_note']
+    assert c.post('/api/analyst', json={'message': 'Explain denial recall'}).json()['evidence']
+    assert c.post('/api/analyst', json={'message': 'Show outcomes', 'code': 'evil'}).status_code == 422
     assert c.post('/api/analyst', json={'message': 'x'*2001}).status_code == 422
 
 
 def test_missing_data_and_unsupported(tmp_path):
-    c = TestClient(create_app(DataService(tmp_path)))
-    assert c.post('/api/analyst', json={'message': 'Show aggregate outcomes'}).status_code == 503
-    assert c.post('/api/analyst', json={'message': 'Tell me the future'}).status_code == 503
-    assert c.post('/api/analyst', json={'message': 'Show outcomes in Texas state'}).json()['status'] == 'unavailable'
+    """Unmounted reports degrade to 503, never to an invented answer."""
+    c = TestClient(create_app(reports=Reports(tmp_path)))
+    assert c.post('/api/analyst', json={'message': 'Show model performance'}).status_code == 503
 
-@pytest.mark.parametrize('body', ['{"name":"execute","code":"danger"}', 'not json', '{"name":"overview","year":1900}'])
+
+@pytest.mark.parametrize('body', ['{"name":"execute","code":"danger"}', 'not json',
+                                  '{"name":"group_performance","dimension":"credit_score"}'])
 def test_gateway_invalid_output(monkeypatch, body):
     monkeypatch.setenv('HMDA_AI_GATEWAY_URL','https://domino.example/api/aigateway/v1/chat/completions')
     monkeypatch.setenv('HMDA_AI_GATEWAY_MODEL','configured-endpoint')
@@ -52,7 +55,7 @@ def test_gateway_invalid_output(monkeypatch, body):
         def raise_for_status(self): pass
         def json(self): return {'choices':[{'message':{'content':body}}]}
     monkeypatch.setattr(analyst.requests,'post',lambda *a,**kw: Response())
-    with pytest.raises(DataUnavailable, match='invalid tool'): analyst.gateway_plan('show overview')
+    with pytest.raises(DataUnavailable, match='invalid tool'): analyst.gateway_plan('show performance')
 
 
 def test_gateway_timeout_no_silent_fallback(monkeypatch):

@@ -27,7 +27,7 @@ from backend import model_api
 from backend.analyst import Question, answer
 from backend.classifier_demo import Application, options as classifier_options, predict
 from backend.config import ROOT
-from backend.data_service import DataService, DataUnavailable
+from backend.data_service import DataUnavailable
 from backend.llm_provider import provider_status
 from backend.reports_v2 import DIMENSIONS, Reports
 
@@ -66,7 +66,8 @@ def _request_agent(path, question=None):
 def create_app(service=None, reports=None):
     app = FastAPI(title='HMDA Mortgage Intelligence', docs_url=None, redoc_url=None,
                   openapi_url='/api/openapi.json')
-    svc = service or DataService()
+    # The analyst reads the same published artifacts the pages do; `service` is
+    # retained only so existing callers can inject a stub.
     rep = reports or Reports()
 
     origins = os.getenv('HMDA_CORS_ORIGINS', '').split(',')
@@ -241,7 +242,7 @@ def create_app(service=None, reports=None):
     def analyst(question: Question):
         if os.getenv('HMDA_ANALYST_AGENT_URL'):
             return _request_agent('api/analyst', question)
-        return answer(svc, question)
+        return answer(rep, question)
 
     # Lineage -------------------------------------------------------------
     @app.get('/api/lineage')

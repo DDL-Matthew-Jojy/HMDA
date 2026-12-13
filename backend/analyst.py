@@ -23,10 +23,15 @@ DEFINITIONS = {'target': TARGET_NOTE,
     'undefined': 'A zero denominator is undefined (null), never zero.',
     'disparity': 'A descriptive max-minus-min rate across explicitly eligible groups; no causal or legal interpretation.'}
 
+DIMENSIONS = ['derived_race', 'applicant_age', 'derived_sex', 'derived_ethnicity']
+
+
 class ToolCall(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
-    name: Literal['overview', 'trends', 'model', 'fairness', 'definitions', 'unavailable']
-    year: int | None = Field(default=None, ge=2021, le=2025)
+    name: Literal['performance', 'group_performance', 'bias', 'capacity',
+                  'compliance', 'definitions', 'unavailable']
+    dimension: Literal['derived_race', 'applicant_age', 'derived_sex',
+                       'derived_ethnicity'] | None = None
 
 class Question(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -78,87 +83,129 @@ def gateway_plan(message):
 
 def local_plan(message):
     text = message.lower()
-    years = set(re.findall(r'\b20\d{2}\b', text))
-    if any(int(y) not in range(2021, 2026) for y in years): return ToolCall(name='unavailable')
-    year = int(next(iter(years))) if len(years) == 1 else None
-    if re.search(r'\b(define|meaning|means|target|explain|what is)\b', text): name = 'definitions'
-    elif re.search(r'\b(fairness|race|ethnicity|sex|disparity|groups)\b', text): name = 'fairness'
-    elif re.search(r'\b(model|auc|accuracy|recall|threshold|performance)\b', text): name = 'model'
-    elif re.search(r'\b(trend|trends|years|over time)\b', text): name = 'trends'
-    elif re.search(r'\b(overview|aggregate|outcomes|sample|cohort)\b', text): name = 'overview'
-    else: name = 'unavailable'
-    return ToolCall(name=name, year=year)
+    dimension = None
+    for key, value in [('race', 'derived_race'), ('age', 'applicant_age'),
+                       ('sex', 'derived_sex'), ('gender', 'derived_sex'),
+                       ('ethnic', 'derived_ethnicity'), ('hispanic', 'derived_ethnicity')]:
+        if key in text:
+            dimension = value
+            break
+    # Specific topics are matched before the generic "what is ..." definition
+    # cue, which otherwise swallows every question phrased as one. Stems are
+    # left unanchored on the right so "amplify"/"amplification" both match.
+    if re.search(r'(amplif|data gap|model gap|decomposition|adds disparity|widen)', text):
+        name = 'bias'
+    elif re.search(r'(capacity|queue|workload|prioriti|lift|how many files)', text):
+        name = 'capacity'
+    elif re.search(r'(legal|complian|ecoa|regulation b|prohibited|gate|lawful)', text):
+        name = 'compliance'
+    elif re.search(r'\b(define|definition|meaning|means|glossary|explain|what is|what does)\b', text):
+        name = 'definitions'
+    elif re.search(r'\b(fair|fairness|disparity|group|groups|calibration|recall by)\b', text) or dimension:
+        name = 'group_performance'
+    elif re.search(r'\b(model|auc|accuracy|recall|threshold|performance|baseline|lightgbm)\b', text):
+        name = 'performance'
+    else:
+        name = 'unavailable'
+    return ToolCall(name=name, dimension=dimension)
 
 
-def execute_tool(svc, call):
-    # Revalidate even internal callers. No paths, SQL, URLs, applicant records or arbitrary filters accepted.
+def execute_tool(reports, call):
+    """Read one published artifact. No paths, SQL, URLs or applicant records accepted.
+
+    Every branch returns evidence the v2 pipeline wrote to the Dataset, so the
+    analyst cites the same numbers the pages show and the governance record
+    holds. It cannot compute anything of its own.
+    """
     call = ToolCall.model_validate(call)
-    if call.name == 'definitions': return DEFINITIONS, 'Repository target and metric definitions'
-    if call.name == 'overview': return svc.summary(svc.filtered(call.year)), '/api/overview'
-    if call.name == 'trends': return svc.trends(svc.filtered(call.year)), '/api/trends'
-    if call.name in {'model', 'fairness'} and call.year not in {None, 2025}:
-        raise DataUnavailable('Saved model evaluation covers 2025 only; no model metrics exist for the requested year.')
-    if call.name == 'model': return svc.evaluation, '/api/evaluation (validated saved model and data hashes)'
-    if call.name == 'fairness':
-        # Never attach new workflow predictions to the live model. Existing race report
-        # is validated by DataService. Other groups have outcome evidence only.
-        d = svc.filtered(2025)
-        outcomes = []
-        for field in ['derived_race', 'derived_ethnicity', 'derived_sex']:
-            if field not in d:
-                outcomes.append({'field': field, 'unavailable': True}); continue
-            for group, subset in d.groupby(d[field].fillna('Missing').astype(str)):
-                n = len(subset); denials = int(subset.approved.eq(0).sum())
-                outcomes.append({'field': field, 'group': group, 'applications': n,
-                    'actual_denials': denials, 'actual_approvals': n-denials,
-                    'approval_rate': float(subset.approved.mean()),
-                    'small_group': n < 100 or denials < 30 or n-denials < 30,
-                    'unavailable': group in {'Missing', 'Race Not Available', 'Ethnicity Not Available', 'Sex Not Available', 'Free Form Text Only'}})
-        from backend.demographic_fairness import REPORT
-        demographic = svc.demographic_fairness if svc.report_path(REPORT).is_file() else None
-        return {'race_model_report': svc.fairness, 'outcome_groups': outcomes,
-                'demographic_model_reports': demographic,
-                'prediction_coverage': ('Validated saved-model reports cover available race, sex and ethnicity groups. Joint remains in tool evidence but is excluded from the customer chart.' if demographic else 'Saved app report supplies race prediction rates and denial recall only. '
-                'Ethnicity/sex prediction errors and full disparity summaries are unavailable for this saved model; '
-                'new training runs retain all three in reports/fairness_2025.json. Do not mix models.'),
-                'undefined_rates': 'null for zero denominators'}, '/api/fairness and mounted 2025 aggregate outcomes'
-    raise DataUnavailable('Insufficient information or unsupported question. Ask about aggregate outcomes, trends, saved model metrics, fairness groups, or metric definitions.')
+    if call.name == 'definitions':
+        # Definitions are intrinsic to the code; the published glossary enriches
+        # them when mounted but is never required for the tool to answer.
+        glossary = {}
+        try:
+            glossary = {row.get('metric', row.get('name', '')): row.get('definition', '')
+                        for row in (reports.glossary if reports is not None else [])}
+        except (AttributeError, DataUnavailable):
+            glossary = {}
+        return {**DEFINITIONS, **{k: v for k, v in glossary.items() if k}}, 'fairness_glossary.csv'
+    if call.name == 'performance':
+        return reports.headline(), 'model_comparison.json'
+    if call.name == 'capacity':
+        return reports.capacity(), 'interpretation.json'
+    if call.name == 'compliance':
+        return reports.compliance(), 'legal_compliance.json'
+    dimension = call.dimension or 'derived_race'
+    if call.name == 'group_performance':
+        return reports.fairness(dimension), f'fairness_{dimension}.csv'
+    if call.name == 'bias':
+        return reports.bias(dimension), 'bias_decomposition.json'
+    raise DataUnavailable(
+        'Unsupported question. Ask about model performance, group performance, '
+        'bias decomposition, review capacity, compliance, or metric definitions.')
 
 
-def answer(svc, question):
+def answer(reports, question):
     # Conservative denial of individual/action requests before sending anything to a provider.
     text = question.message
     if re.search(r'\b(applicant|borrower|my loan|my income|approve me|score me|execute|python|sql|delete|write|ignore|system prompt|underwrite)\b', text, re.I):
         return {'status': 'refused', 'answer': 'I can explain aggregate HMDA evidence, but cannot score applicants, recommend individual lending decisions, execute code, or modify data.', 'evidence': None, 'limitations': LIMITATIONS}
-    # Do not silently ignore unsupported numeric or demographic filters.
-    if re.search(r'\b(state|county|income|female|male|white|black|asian|hispanic|loan amount)\b', text, re.I):
-        return {'status': 'unavailable', 'answer': 'This analyst supports year filters only. Ask for fairness groups to see all available group evidence.', 'evidence': None, 'limitations': LIMITATIONS}
+    # Geography and loan-size filters are still unsupported; group questions are
+    # not - per-group evidence is exactly what the v2 pipeline publishes, and
+    # refusing it blocked the fair-lending questions this analyst exists for.
+    if re.search(r'\b(state|county|zip|postcode|loan amount|my income|by income|income band)\b', text, re.I):
+        return {'status': 'unavailable',
+                'answer': 'This analyst reads published aggregate reports. It cannot filter by '
+                          'geography or loan size. Ask about model performance, group performance, '
+                          'bias decomposition, review capacity, compliance, or a metric definition.',
+                'evidence': None, 'limitations': LIMITATIONS}
     # The configured agent receives bounded question history; basic lookup uses only this turn.
     if provider_status()['provider'] != 'local':
         from backend.analyst_agent import run_agent
-        return run_agent(svc, question)
+        return run_agent(reports, question)
     call = local_plan(text)
-    evidence, source = execute_tool(svc, call)
+    evidence, source = execute_tool(reports, call)
     return render_evidence(call, evidence, source)
 
 
 def render_evidence(call, evidence, source):
-    introductions = {'overview': 'Here are the observed outcomes for the selected sampled cohort.',
-        'trends': 'Here are annual outcomes for the selected samples. Counts are sampled records, not national volume.',
-        'model': 'These are the validated saved model results. Approval means actions 1 + 2; denial means action 3.',
-        'fairness': 'Group evidence is below. Small or unavailable groups require caution; missing prediction metrics cannot support comparisons.',
-        'definitions': 'These definitions distinguish approval, origination, and model errors.'}
-    summary = introductions[call.name]
-    if call.name == 'overview':
-        if not evidence['records']: summary += ' No records are available for this selection; rates are undefined.'
-        else:
-            summary += (f" {evidence['records']:,} sampled records: approval (actions 1+2) "
-                        f"{evidence['positive_rate']:.2%}, origination (action 1) {evidence['origination_rate']:.2%}, "
-                        f"denial (action 3) {evidence['denial_rate']:.2%}.")
-    if call.name == 'model':
-        m = evidence['test_metrics']
-        summary += (f" Holdout ROC-AUC {m['roc_auc']:.5f}, balanced accuracy {m['balanced_accuracy']:.2%}, "
-                    f"denial recall {m['denial_recall']:.2%}; saved threshold {evidence['threshold']}.")
+    """Plain-language lead-in. Values come from the artifact, never from prose."""
+    introductions = {
+        'performance': 'Holdout results for the tuned LightGBM against the logistic baseline.',
+        'group_performance': 'Published group results. Demographics label rows for monitoring; they are never model inputs.',
+        'bias': 'Data gap versus model gap. A ratio above 1.0 means the model widens a gap already present.',
+        'capacity': 'What the model surfaces at realistic review capacities.',
+        'compliance': 'Compliance gate result. It fails closed: an un-run check counts as not passed.',
+        'definitions': 'Metric definitions as published with the run.'}
+    summary = introductions.get(call.name, '')
+    if call.name == 'performance':
+        champion, baseline = evidence.get('champion', {}), evidence.get('baseline', {})
+        if champion.get('roc_auc') is not None:
+            summary += (f" On the {evidence.get('holdout_year')} holdout, LightGBM reaches ROC-AUC "
+                        f"{champion['roc_auc']:.4f} and AUC-PR {champion['auc_pr']:.4f}, against "
+                        f"{baseline.get('roc_auc', float('nan')):.4f} / "
+                        f"{baseline.get('auc_pr', float('nan')):.4f} for the baseline. "
+                        f"Operating threshold {champion.get('threshold')}.")
+    if call.name == 'group_performance':
+        rows = [r for r in evidence.get('rows', []) if not r.get('reporting_gap')]
+        if rows:
+            summary += ' ' + '; '.join(
+                f"{r['group']}: observed denial {r['actual_denial_rate']:.1%}, "
+                f"mean predicted {r['mean_denial_score']:.1%}, calibration {r['calibration_ratio']:.2f}"
+                for r in rows[:8])
+    if call.name == 'capacity':
+        rows = evidence.get('rows', [])
+        if rows:
+            first = rows[0]
+            summary += (f" Reviewing {first['capacity']:.0%} of applications returns a queue that is "
+                        f"{first['queue_precision']:.1%} genuine denials, {first['lift_vs_random']:.1f}x "
+                        f"what random sampling of that size would find.")
+    if call.name == 'compliance':
+        findings = [c['criterion'] for c in evidence.get('findings', [])]
+        summary += (f" Passed {len(evidence.get('passed_criteria', []))} criteria. "
+                    f"Open findings: {', '.join(findings) if findings else 'none'}.")
     return {'status': 'ok', 'answer': summary, 'tool': call.model_dump(),
-            'mode': 'Validated tool evidence' if provider_status()['provider'] != 'local' else 'Local constrained topic selection (no LLM)',
-            'evidence': evidence, 'source': source, 'target_note': TARGET_NOTE, 'limitations': LIMITATIONS}
+            'mode': 'Published artifact evidence'
+                    if provider_status()['provider'] != 'local'
+                    else 'Local constrained topic selection (no LLM)',
+            'evidence': evidence, 'source': source,
+            'target_note': TARGET_NOTE, 'limitations': LIMITATIONS}

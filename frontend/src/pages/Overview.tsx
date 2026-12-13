@@ -56,10 +56,12 @@ function Headline(){
    <Stat label="Operating threshold" value={String(d.champion?.threshold ?? '—')} note="Score at or above this is flagged as denial risk"/>
    <Stat label="Training rows" value={num(d.training_rows?.lightgbm_tuned)} note="2021–2023 applications, every row"/>
   </div>
-  <p className="body-copy">{d.headline}</p>
-  <p className="body-copy">Read that in proportion. A ROC-AUC near 0.82 is moderate, not strong: at the operating threshold the model catches roughly half of the applications that were actually denied, so it is a screening and monitoring aid rather than anything that could stand in for underwriting. Public HMDA carries no credit score, assets, reserves or employment history — the variables an underwriter leans on hardest — which bounds how well any model fit to this data can do.</p>
-  {d.caveat&&<Notice>{d.caveat}</Notice>}
-  <p className="chart-note">{d.target_note}</p></>}
+  <p className="body-copy">The tuned LightGBM beats the logistic baseline on every measure. It is a tool for deciding which applications to look at first — not a replacement for underwriting, and not a judgement about any individual.</p>
+  <details><summary>Why it can only go so far</summary>
+   <p className="chart-note">{d.headline}</p>
+   <p className="chart-note">Public HMDA data has no credit score, assets, reserves or employment history — the things an underwriter relies on most. Any model built on this data is bounded by that, which is why it is used for prioritising review rather than deciding outcomes.</p>
+   <p className="chart-note">{d.target_note}</p></details>
+  {d.caveat&&<Notice>{d.caveat}</Notice>}</>}
  </State>
 }
 
@@ -73,59 +75,28 @@ function Capacity(){
    subtitle="Capture and precision at realistic review capacities, against random sampling.">
   <State request={capacity}>
    {d&&<>
-   <p className="body-copy">No team reviews every file. The honest test of a screening model is what it surfaces when you can review only a small share — and here the ranking is doing real work even though the headline AUC is moderate.</p>
+   <p className="body-copy">Nobody reviews every application. The question that matters is: <strong>if you can only look at some of them, which ones should you look at?</strong> That is what this model is for — it sorts applications by risk so the ones most likely to be denied come first.</p>
+   {top&&<p className="body-copy">Review the riskiest <strong>{Math.round(top.capacity*100)}%</strong> — that is {num(top.reviews)} of {num(d.population)} applications — and <strong>{pct(top.queue_precision,0)} of what you open is a real denial</strong>. Pick the same number at random and you would find about {top.lift_vs_random?dec(top.lift_vs_random,0):'—'}× fewer.</p>}
    {top&&<div className="stats">
-     <Stat label="Review capacity" value={`${Math.round(top.capacity*100)}%`} note={`${num(top.reviews)} of ${num(d.population)} applications`}/>
-     <Stat label="Of those flagged, truly denied" value={pct(top.queue_precision,1)} note="Queue precision at that cut"/>
-     <Stat label="Better than random" value={`${dec(top.lift_vs_random,1)}×`} note="Denials found versus sampling at random"/>
-     <Stat label="Denial base rate" value={pct(d.prevalence)} note={`${num(d.denials)} denials in the holdout`}/>
+     <Stat label="If you review this share" value={`${Math.round(top.capacity*100)}%`} note={`${num(top.reviews)} applications`}/>
+     <Stat label="…this much is a real denial" value={pct(top.queue_precision,0)} note="Out of everything you open"/>
+     <Stat label="…compared with random" value={`${dec(top.lift_vs_random,1)}× better`} note="Real denials found for the same effort"/>
+     <Stat label="Denials overall" value={pct(d.prevalence,1)} note={`${num(d.denials)} of ${num(d.population)} applications`}/>
    </div>}
    <div className="table-wrap"><table>
-    <thead><tr><th>If you can review…</th><th>Files</th><th>Share of all denials found</th><th>Of those reviewed, truly denied</th><th>Versus random</th></tr></thead>
+    <thead><tr><th>If you review…</th><th>That many applications</th><th>You catch this share of all denials</th><th>And this much of what you open is a real denial</th><th>Better than random by</th></tr></thead>
     <tbody>{(d.rows||[]).map((r:any)=><tr key={r.capacity}>
      <td><strong>{Math.round(r.capacity*100)}% of applications</strong></td>
      <td>{num(r.reviews)}</td><td>{pct(r.capture_rate,1)}</td>
      <td>{pct(r.queue_precision,1)}</td><td>{dec(r.lift_vs_random,1)}×</td></tr>)}
     </tbody></table></div>
-   <p className="chart-note">Read the first row as: reviewing the 1% of applications the model scores highest returns a queue that is {top?pct(top.queue_precision,1):'—'} genuine denials, about {top?dec(top.lift_vs_random,1):'—'}× what random sampling of the same size would find. Precision falls as the queue grows, which is the trade-off to decide deliberately rather than inherit from a default.</p>
-   <p className="chart-note">The operating threshold of {d.threshold} was chosen on the 2024 validation split by maximising denial F1 — which weights a missed denial and a wasted review equally. That is a business dial, not a property of the model; a different cost ratio should move it.</p>
-   </>}
-  </State>
- </Panel>
-}
-
-function ModelDetail(){
- const detail=useApi('model/detail')
- const d=detail.data
- const leaky=Object.keys(d?.excluded_leaky_fields||{})
- const protectedFields:string[]=d?.excluded_protected_attributes||[]
- return <Panel title="The model: LightGBM, Optuna-tuned, Platt-calibrated"
-   subtitle="Gradient-boosted decision trees, searched with Optuna and calibrated so the score reads as a probability.">
-  <State request={detail}>
-   {d&&<>
-   <p className="body-copy">LightGBM builds an ensemble of shallow decision trees, each one correcting the errors of those before it. That suits this data: the signal is mostly in interactions and thresholds — a high debt-to-income ratio matters more at a high loan-to-value, and both matter differently by loan type — which a linear model can only approximate. Hyperparameters were searched with <strong>Optuna</strong> (tree-structured Parzen estimator) with median pruning and early stopping, so unpromising configurations were abandoned rather than trained to completion.</p>
-   <p className="body-copy">Raw boosted scores are not probabilities; they are ranked well but poorly scaled. A <strong>Platt calibration</strong> step fits a logistic transform on held-out data so a score of 0.30 means roughly a 30% denial rate. That is what makes the operating threshold meaningful and the per-group calibration ratios on this page interpretable.</p>
-   <div className="grid-two">
-    <div><h3>Inputs ({d.features?.length||0})</h3>
-     <p className="chart-note">{(d.features||[]).join(', ')}</p></div>
-    <div><h3>Held out by policy</h3>
-     <p className="chart-note"><strong>Prohibited bases ({protectedFields.length}):</strong> {protectedFields.join(', ')||'—'} — excluded from training and refused at the scoring endpoint.</p>
-     <p className="chart-note"><strong>Leaky fields ({leaky.length}):</strong> fields only knowable after the decision, such as denial reason and rate spread. Including them would inflate accuracy and teach the model nothing.</p></div>
-   </div>
-   <h3>What moves the score</h3>
-   <Chart data={(d.shap||[]).slice(0,10).map((s:any)=>({name:s.feature,mean_abs_shap:s.mean_abs_shap}))}
-     horizontal height={380} series={[{key:'mean_abs_shap',name:'Mean |SHAP| (log-odds)',color:blue}]}/>
-   <p className="chart-note">Mean absolute SHAP value: how much each input moves the score on average, regardless of direction. Debt-to-income and loan-to-value dominate — the two ratios an underwriter would look at first.</p>
-   {d.split&&<><h3>Split</h3><dl>
-     <dt>Train</dt><dd>{(d.split.train||[]).join(', ')||'—'}</dd>
-     <dt>Validate</dt><dd>{(d.split.validation||[]).join(', ')||'—'}</dd>
-     <dt>Holdout</dt><dd>{(d.split.holdout||[]).join(', ')||'—'}</dd>
-   </dl><p className="chart-note">Split by year, not at random: the model is tested on applications from a year it never saw, which is how it would be used.</p></>}
+   <p className="chart-note">The trade-off runs down the table: review more and you catch more denials, but a larger share of what you open turns out to be fine. Where to stop is a business decision about reviewer time, not a property of the model.</p>
+   <details><summary>How the cut-off was chosen</summary><p className="chart-note">The operating threshold of {d.threshold} was selected on the 2024 validation data by balancing missed denials against wasted reviews equally. If a missed denial costs more than a wasted review, the threshold should move.</p></details>
    </>}
   </State>
  </Panel>
 }
 
 export function Overview(){
- return <><Headline/><Capacity/><Performance/><ModelDetail/></>
+ return <><Headline/><Capacity/><Performance/></>
 }

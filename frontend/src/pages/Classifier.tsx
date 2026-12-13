@@ -2,6 +2,7 @@ import { FormEvent, useState } from 'react'
 import { ShieldCheck } from 'lucide-react'
 import { useApi, post, pct, dec } from '../lib/api'
 import { Notice, Panel, State } from '../components/UI'
+import { ModelDetail } from './ModelDetail'
 
 type Values = Record<string,string>
 const EMPTY:Values={loan_amount:'',income:'',combined_loan_to_value_ratio:'',property_value:'',
@@ -125,5 +126,6 @@ export function Classifier(){
     </div>}
    </State>
   </Panel>
+  <ModelDetail/>
  </>
 }
