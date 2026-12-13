@@ -22,3 +22,7 @@ __pycache__/
 *.pyc
 node_modules/
 outputs/
+
+# The Model API loads this bundled artifact; everything else under models/ stays ignored.
+!models/hmda_denial_lightgbm.joblib
+!models/hmda_denial_model_card.json

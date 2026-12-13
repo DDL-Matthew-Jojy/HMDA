@@ -40,7 +40,7 @@ def test_explicit_provider_and_redacted_status(monkeypatch):
 def test_openai_multi_step_agent_and_payload(monkeypatch):
     configure(monkeypatch)
     sent = []
-    calls = iter([tool('read_hmda', {'name': 'definitions', 'year': None}),
+    calls = iter([tool('read_hmda', {'name': 'definitions', 'dimension': None}),
                   tool('finish_analysis', {'evidence_ids': ['E1'], 'conclusion': 'supported'}, 'call2')])
     def post(url, **kwargs):
         assert url == 'https://api.openai.com/v1/chat/completions'

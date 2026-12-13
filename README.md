@@ -2,7 +2,90 @@
 
 Historical Lending Analytics, Model Intelligence & Fair-Lending Monitoring.
 
-A React + TypeScript + Tailwind/Recharts dashboard served by one FastAPI process. It reads the existing Domino Dataset without modifying it. This is historical research and monitoring, **not underwriting**. No individual decision endpoint is provided.
+A React + TypeScript + Tailwind/Recharts dashboard served by one FastAPI process, plus a leakage-free modelling pipeline (`pipeline/`) with a logistic baseline, an Optuna-tuned LightGBM challenger, SHAP explanations and a wide fair-lending audit. This is historical research and monitoring, **not underwriting**.
+
+## v2 modelling pipeline — start here
+
+```bash
+python -m pipeline.train --tracking required --register   # clean -> baseline -> tuned LightGBM -> explain -> audit
+python jobs/build_hmda_dataset.py --archive HMDA-project.zip   # publish raw + cleaned data to the Domino Dataset
+python jobs/preflight_check.py --mode all                 # pre-training gate (schema, leakage, balance, drift)
+python jobs/preflight_check.py --mode leakage             # the deliberate failed-Job demo
+python scripts/domino_ops.py status                       # jobs, registered models, model APIs
+```
+
+| | |
+|---|---|
+| **Target** | `denied` = `action_taken == 3` (~8.7% prevalence), so AUC-PR and recall describe denials rather than the 91% majority class |
+| **Leakage removed** | `denial_reason_1..4`, `interest_rate`, `rate_spread`, loan-cost fields, `purchaser_type`, `hoepa_status`, `aus_1..5` — enforced by `assert_no_leakage()` on every model input, the scoring path and a standalone Job gate |
+| **Also excluded** | race / ethnicity / sex / age (kept for the audit, never features) and `lei` / tract / county identifiers |
+| **Models** | tuned L2 logistic baseline; LightGBM tuned by Optuna with three stopping rules (per-trial early stopping, median pruning, study patience + timeout); both Platt-calibrated on validation |
+| **Compared on** | ROC-AUC, AUC-PR (vs prevalence baseline) and denial recall, with per-model bootstrap intervals and a **paired** bootstrap of the difference |
+| **Explained by** | TreeSHAP (global ranking, beeswarm, dependence, and mean SHAP **per demographic group**) and logistic coefficients with odds ratios, Wald z and 95% intervals |
+| **Audited across** | race, ethnicity, sex and age, plus race x sex / race x ethnicity / age x race intersections — adverse impact ratio with four-fifths flags and bootstrap intervals, statistical parity, equal opportunity, equalised odds, predictive parity, treatment equality, per-group AUC and calibration, and a **proxy probe** measuring how much of each protected attribute the model's own features recover |
+| **Domino surfaces** | Dataset (`raw/` + `clean/`), Jobs (training + preflight gate + failure demo), Experiments (nested MLflow runs), Registered Model `hmda-denial-lightgbm`, Model API `model.py:predict` |
+
+### Documentation
+
+Start with the doc for your question, not the top of this file.
+
+| Doc | Answers |
+|---|---|
+| [V2_PIPELINE.md](docs/V2_PIPELINE.md) | How the pipeline works end to end |
+| [METRICS.md](docs/METRICS.md) | What each metric means in lender terms, why ROC-AUC is not accuracy, how the threshold was picked |
+| [FAIR_LENDING.md](docs/FAIR_LENDING.md) | ECOA / Regulation B, the named fairness metrics, disparate treatment vs impact, proxy discrimination |
+| [GOVERNANCE.md](docs/GOVERNANCE.md) | The promotion gate, SR 11-7 and NIST AI RMF mapping, evidence inventory, re-approval triggers |
+| [SECURITY.md](docs/SECURITY.md) | What leaves the perimeter, who can access what, the audit chain, residual risks |
+| [PERSONAS.md](docs/PERSONAS.md) | Who this is for — business, DS/MLE, risk & compliance, IT security — and the decision-support boundary |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | System, data-lineage and governance diagrams |
+| [SCALE.md](docs/SCALE.md) | What changes at 20M rows a year: partitioned Parquet, Spark, Ray, Databricks |
+| [FAILED_JOBS.md](docs/FAILED_JOBS.md) | What a failed Domino Job looks like and how to debug it, with real run evidence |
+| [AGENT_TESTS.md](docs/AGENT_TESTS.md) | How the analyst agent is tested and how hallucination is prevented by construction |
+| [LIFE_SCIENCES.md](docs/LIFE_SCIENCES.md) | Transferring the pattern to a regulated life-sciences setting; 21 CFR Part 11 gap analysis |
+| [flows/README.md](flows/README.md) | Chaining the Jobs into one Domino Flow |
+
+### The boundary, stated once
+
+This is **decision support for retrospective portfolio monitoring**. It may be
+used to prioritise a human review queue and to run fair-lending tests. It must
+never be used to approve or deny an application, to price one, to generate an
+adverse-action reason under 12 CFR 1002.9, or in anything applicant-facing.
+Race, ethnicity, sex and age are excluded from the model because using them in a
+mortgage credit decision is illegal under ECOA; they are retained for monitoring
+only. See [PERSONAS.md](docs/PERSONAS.md#the-decision-support-boundary).
+
+### What the audit found
+
+The headline is not the accuracy gain. Three findings came out of the fairness
+work that the metrics table alone would have hidden:
+
+- **The model under-predicts denial risk for the groups with the highest observed
+  denial rates.** Group calibration ratio is 1.13 for White applicants, 0.85 for
+  Black or African American, 0.63 for American Indian or Alaska Native. Residual
+  disparity is positive and significant for all three minority groups after
+  controlling for DTI, LTV and income. For a review queue this is the damaging
+  direction: those files are never surfaced.
+- **Age is the only axis where the model adds disparity.** Applicants over 74 carry
+  a +1.51pp denial-rate gap in the data and a +4.73pp gap in the model — a ratio of
+  3.12. Every race, ethnicity and sex gap is attenuated, not amplified.
+- **Every disparate impact ratio passes the four-fifths screen** (0.906-0.994).
+  Which is the point: passing that screen is not a clean bill of health.
+
+The promotion gate refuses to release the current version on the calibration
+finding. That is the gate working, not a bug.
+
+### Provenance
+
+Jobs run from a pinned Git commit. Registered version 6 carries
+`mlflow.source.git.commit = ea70313d` matching its own `run.json` on a clean tree,
+and governance bundle `5b152599` holds its evidence under the Model Risk
+Management policy. Versions 1-5 predate that: they were produced while the
+project's Git credential was read-only, so their commit tag names a commit that
+is **not** the code that ran. Do not read provenance off those versions - see
+[SECURITY.md](docs/SECURITY.md#51-provenance).
+
+Everything below documents the v1 dashboard, its saved models and its API
+contracts, which v2 leaves untouched.
 
 ## Complete training workflow and handoff
 
