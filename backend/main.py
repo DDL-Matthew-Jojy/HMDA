@@ -13,6 +13,7 @@ import os
 import platform
 import re
 import subprocess
+from contextlib import asynccontextmanager
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -63,9 +64,33 @@ def _request_agent(path, question=None):
         raise DataUnavailable('Connected agent is unavailable. Retry later.') from exc
 
 
+@asynccontextmanager
+async def _lifespan(_app):
+    """Auto-instrument the LLM clients before the first request is served.
+
+    Without this the agent's spans carry tool lineage but no token counts,
+    latency or cost, because those come from the client library rather than
+    from our own spans. Each framework is enabled on its own so a client that
+    is absent from the environment cannot stop the others being traced, and a
+    tracing failure never prevents the app from starting.
+    """
+    if os.getenv('HMDA_DISABLE_DOMINO_TRACING') != '1':
+        try:
+            import mlflow
+        except Exception:
+            mlflow = None
+        if mlflow is not None:
+            for framework in ('openai', 'anthropic'):
+                try:
+                    getattr(mlflow, framework).autolog()
+                except Exception:
+                    pass
+    yield
+
+
 def create_app(service=None, reports=None):
     app = FastAPI(title='HMDA Mortgage Intelligence', docs_url=None, redoc_url=None,
-                  openapi_url='/api/openapi.json')
+                  openapi_url='/api/openapi.json', lifespan=_lifespan)
     # The analyst reads the same published artifacts the pages do; `service` is
     # retained only so existing callers can inject a stub.
     rep = reports or Reports()

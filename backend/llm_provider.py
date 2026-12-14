@@ -42,6 +42,38 @@ def provider_status():
             'status_note': 'Configuration only; a successful analyst request verifies live access.'}
 
 
+def openai_prose(messages):
+    """One completion with no tools, for writing the final answer.
+
+    Separate from `openai_request`, which pins `tool_choice='required'` and so
+    can only ever return a function call. The caller is responsible for checking
+    that every number in the returned prose also appears in the evidence; this
+    function only carries the text back.
+    """
+    token = os.getenv('OPENAI_API_KEY', '').strip()
+    if not token:
+        raise DataUnavailable('OpenAI is selected but OPENAI_API_KEY is missing. Configure the server secret and restart.')
+    model = os.getenv('HMDA_OPENAI_MODEL', DEFAULT_OPENAI_MODEL).strip()
+    payload = {'model': model, 'messages': messages, 'max_completion_tokens': 900, 'store': False}
+    if model.startswith('gpt-5.4-mini'):
+        payload['reasoning_effort'] = 'none'
+    elif model.startswith('gpt-5-mini'):
+        payload['reasoning_effort'] = 'minimal'
+    try:
+        response = requests.post(OPENAI_URL, headers={'Authorization': f'Bearer {token}'},
+                                 json=payload, timeout=(5, 30), allow_redirects=False)
+        if response.status_code != 200:
+            raise DataUnavailable('OpenAI could not write the summary; the cited evidence is shown instead.')
+        content = response.json()['choices'][0]['message'].get('content') or ''
+        if not content.strip():
+            raise DataUnavailable('OpenAI returned an empty summary; the cited evidence is shown instead.')
+        return content.strip()
+    except requests.RequestException:
+        raise DataUnavailable('Cannot reach OpenAI to write the summary; the cited evidence is shown instead.') from None
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        raise DataUnavailable('OpenAI returned an unreadable summary; the cited evidence is shown instead.') from None
+
+
 def openai_request(messages, tools):
     """One tool-calling round. Never expose credentials or provider response bodies."""
     token = os.getenv('OPENAI_API_KEY', '').strip()
