@@ -196,13 +196,24 @@ def publish_agent(args):
     MLflow artifacts (`scripts/register_agent.py`) rather than as a second copy
     of published evidence committed to Git.
     """
-    payload = {'projectId': os.environ['DOMINO_PROJECT_ID'], 'name': args.name,
+    project = os.environ['DOMINO_PROJECT_ID']
+    payload = {'projectId': project, 'name': args.name,
                'description': args.description,
                'registeredModelName': args.registered_model_name,
                'registeredModelVersion': args.registered_model_version}
     if args.environment_id:
         payload['environmentId'] = args.environment_id
-    result = api('/v1/models', method='POST', payload=payload)
+    # POST /v1/models always creates a *new* Model API, so publishing twice under
+    # one name leaves two deployments side by side in the Deployments tab with
+    # nothing to tell them apart. Add a version to the existing one instead.
+    existing = [m for m in api(f'/v4/modelManager/getModels?projectId={project}')
+                if m.get('name') == args.name]
+    if existing:
+        model_id = existing[0]['id']
+        result = api(f'/v1/models/{model_id}/versions', method='POST', payload=payload)
+        print(f'Added a version to existing Model API {model_id} ({args.name}).')
+    else:
+        result = api('/v1/models', method='POST', payload=payload)
     print(json.dumps(result, indent=2))
     return result
 
