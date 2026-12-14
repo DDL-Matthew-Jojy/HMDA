@@ -46,7 +46,12 @@ def _resolve(identifier):
     status = product.get('status')
     if status not in ('Running', 'Sleeping'):
         return None, f"Agent is {status or 'unavailable'}."
-    url = (product.get('runningAppUrl') or '').strip()
+    # The vanity path is what a browser actually reaches, and it is the path
+    # that produced a real agent trace when the agent's own chat page was used.
+    # runningAppUrl is the platform's UI route: it answers with Domino's HTML
+    # shell rather than the agent, and its instance id changes on every restart.
+    vanity = (product.get('vanityUrl') or '').strip()
+    url = f'/apps/{vanity}' if vanity else (product.get('runningAppUrl') or '').strip()
     if not url:
         return None, f'Agent is {status} but reports no URL.'
     if status == 'Sleeping':
