@@ -11,14 +11,15 @@ PYTHON="${HMDA_PYTHON:-python}"
 # page calls this; there is no local model and no fallback.
 export HMDA_MODEL_API_ID="${HMDA_MODEL_API_ID:-6b177804974c7f6cdf69e37a}"
 
-# Route agent traces to this deployment's Performance tab. domino.agents'
-# init_tracing() only pins `agent_experiment_<DOMINO_APP_ID>` when is_agent()
-# is true, and is_agent() reads exactly these two variables. Domino does not
-# set them for us. Without them every span is emitted against experiment 0,
-# whose artifact location rejects it, so tracing looks enabled and records
-# nothing. This is the App's own id, stable across restarts.
+# The analyst is the hmda-analyst Agent deployment; this App is its front end.
+# Analyst calls therefore belong in the Agent's Performance tab, so this is the
+# Agent's id, not the App's. domino.agents' init_tracing() pins
+# `agent_experiment_<DOMINO_APP_ID>` only when is_agent() is true, and is_agent()
+# reads exactly these two variables. Domino does not set them for us; without
+# them every span is emitted against experiment 0, whose artifact location
+# rejects it, so tracing looks enabled and records nothing.
 export DOMINO_AGENT_IS_PROD="${DOMINO_AGENT_IS_PROD:-true}"
-export DOMINO_APP_ID="${DOMINO_APP_ID:-6b1dd5fd79c7ab7dd8acac88}"
+export DOMINO_APP_ID="${DOMINO_APP_ID:-6b2065c879c7ab7dd8acc206}"
 
 APP_LISTEN_PORT="${PORT:-8888}"
 [[ "$APP_LISTEN_PORT" =~ ^[0-9]+$ ]] && (( APP_LISTEN_PORT > 0 && APP_LISTEN_PORT < 65536 )) || { echo 'PORT must be 1-65535'; exit 1; }

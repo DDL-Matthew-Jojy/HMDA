@@ -68,6 +68,28 @@ def tracing_status():
                      'or HMDA_TRACE_EXPERIMENT for a Workspace or Job.'}
 
 
+def _claim_agent_identity():
+    """Stamp the trace with the configured agent id.
+
+    Domino's MLflow proxy tags each trace with the id of the deployment whose
+    container emitted it. The App's container is not the Agent, so a trace from
+    the App's analyst arrives tagged with the App's id and is filtered out of
+    the Agent's Performance tab, which queries
+    `tags.mlflow.domino.app_id = <agent id>`. The analyst is the Agent, so the
+    trace is re-tagged to say so and the App's calls appear alongside the
+    Agent's own. Setting the tag is best effort; failing it only affects where
+    the trace is listed.
+    """
+    agent_id = os.getenv('DOMINO_APP_ID')
+    if not agent_id or os.getenv('DOMINO_AGENT_IS_PROD', '').lower() != 'true':
+        return
+    try:
+        import mlflow
+        mlflow.update_current_trace(tags={'mlflow.domino.app_id': agent_id})
+    except Exception as exc:
+        _note(f'could not stamp agent id on the trace: {type(exc).__name__}: {exc}')
+
+
 def _load_add_tracing():
     from domino.agents.tracing import add_tracing
     return add_tracing
@@ -123,6 +145,7 @@ def trace_agent_call(execute):
 
     def traced_entry():
         state['started'] = True
+        _claim_agent_identity()
         token = _TRACE_ACTIVE.set(True)
         try:
             result = execute()

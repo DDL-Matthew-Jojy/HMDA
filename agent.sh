@@ -6,8 +6,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 if [[ -d .venv/bin ]]; then export PATH="$PWD/.venv/bin:$PATH"; fi
 PYTHON="${HMDA_PYTHON:-python}"
 
-# Route this Agent deployment's traces to its own Performance tab. See the
-# same block in app.sh: domino.agents' is_agent() reads exactly these two
+# This Agent's own id. app.sh exports the same value, so the analyst reports
+# one trace stream whether it is reached through the App or through this
+# deployment's chat page. domino.agents' is_agent() reads exactly these two
 # variables, and Domino does not set them.
 export DOMINO_AGENT_IS_PROD="${DOMINO_AGENT_IS_PROD:-true}"
 export DOMINO_APP_ID="${DOMINO_APP_ID:-6b2065c879c7ab7dd8acc206}"
