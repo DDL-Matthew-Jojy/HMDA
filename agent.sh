@@ -15,7 +15,7 @@ PORT_TO_BIND="${PORT:-8888}"
 
 # The agent answers only from published reports. Failing here beats deploying an
 # agent that starts cleanly and then cannot read a single piece of evidence.
-"$PYTHON" -c 'from backend.reports_v2 import Reports; Reports().model_comparison()' \
+"$PYTHON" -c 'from backend.reports_v2 import Reports; assert Reports().comparison' \
   || { echo 'Published reports unavailable. Mount the HMDA-Loan-Analysis Dataset on this Agent.'; exit 1; }
 
 echo "Starting HMDA analyst agent on 0.0.0.0:$PORT_TO_BIND"
