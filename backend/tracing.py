@@ -3,6 +3,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import os
 import sys
+import threading
+import time
 
 _TRACE_ACTIVE = ContextVar('hmda_trace_active', default=False)
 
@@ -68,26 +70,43 @@ def tracing_status():
                      'or HMDA_TRACE_EXPERIMENT for a Workspace or Job.'}
 
 
-def _claim_agent_identity():
-    """Stamp the trace with the configured agent id.
+def _agent_id():
+    """The Agent this analyst reports as, or None when not deployment-traced."""
+    if os.getenv('DOMINO_AGENT_IS_PROD', '').lower() != 'true':
+        return None
+    return os.getenv('DOMINO_APP_ID') or None
 
-    Domino's MLflow proxy tags each trace with the id of the deployment whose
-    container emitted it. The App's container is not the Agent, so a trace from
-    the App's analyst arrives tagged with the App's id and is filtered out of
-    the Agent's Performance tab, which queries
-    `tags.mlflow.domino.app_id = <agent id>`. The analyst is the Agent, so the
-    trace is re-tagged to say so and the App's calls appear alongside the
-    Agent's own. Setting the tag is best effort; failing it only affects where
-    the trace is listed.
+
+def _stamp_agent_id(trace_id, agent_id):
+    """Re-tag a finished trace with the Agent's id.
+
+    Domino's MLflow proxy overwrites `mlflow.domino.*` tags at export with the
+    ids of the container that emitted the trace, so a trace from the App's
+    analyst lands tagged with the App. The Agent's Performance tab queries
+    `tags.mlflow.domino.app_id = <agent id>`, which excludes it. Setting the tag
+    during the trace does not survive export; setting it afterwards does.
+
+    Runs off the request thread because the trace exports asynchronously, so
+    the tag write has to be retried and must not add latency to the answer.
     """
-    agent_id = os.getenv('DOMINO_APP_ID')
-    if not agent_id or os.getenv('DOMINO_AGENT_IS_PROD', '').lower() != 'true':
-        return
+    def write():
+        from mlflow.tracking import MlflowClient
+        client = MlflowClient()
+        for attempt in range(6):
+            try:
+                client.set_trace_tag(trace_id, 'mlflow.domino.app_id', agent_id)
+                return
+            except Exception as exc:
+                if attempt == 5:
+                    _note(f'could not tag trace {trace_id} as agent {agent_id}: '
+                          f'{type(exc).__name__}: {exc}')
+                    return
+                time.sleep(1.0)
+
     try:
-        import mlflow
-        mlflow.update_current_trace(tags={'mlflow.domino.app_id': agent_id})
+        threading.Thread(target=write, name='hmda-trace-tag', daemon=True).start()
     except Exception as exc:
-        _note(f'could not stamp agent id on the trace: {type(exc).__name__}: {exc}')
+        _note(f'could not start trace tagging thread: {type(exc).__name__}: {exc}')
 
 
 def _load_add_tracing():
@@ -145,7 +164,13 @@ def trace_agent_call(execute):
 
     def traced_entry():
         state['started'] = True
-        _claim_agent_identity()
+        try:
+            import mlflow
+            span = mlflow.get_current_active_span()
+            if span is not None:
+                state['trace_id'] = span.trace_id
+        except Exception:
+            pass
         token = _TRACE_ACTIVE.set(True)
         try:
             result = execute()
@@ -164,6 +189,9 @@ def trace_agent_call(execute):
         if state.get('started'):
             raise
         return execute()
+    agent_id = _agent_id()
+    if agent_id and state.get('trace_id'):
+        _stamp_agent_id(state['trace_id'], agent_id)
     return state['result']
 
 
