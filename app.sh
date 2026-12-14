@@ -11,6 +11,15 @@ PYTHON="${HMDA_PYTHON:-python}"
 # page calls this; there is no local model and no fallback.
 export HMDA_MODEL_API_ID="${HMDA_MODEL_API_ID:-6b177804974c7f6cdf69e37a}"
 
+# Route agent traces to this deployment's Performance tab. domino.agents'
+# init_tracing() only pins `agent_experiment_<DOMINO_APP_ID>` when is_agent()
+# is true, and is_agent() reads exactly these two variables. Domino does not
+# set them for us. Without them every span is emitted against experiment 0,
+# whose artifact location rejects it, so tracing looks enabled and records
+# nothing. This is the App's own id, stable across restarts.
+export DOMINO_AGENT_IS_PROD="${DOMINO_AGENT_IS_PROD:-true}"
+export DOMINO_APP_ID="${DOMINO_APP_ID:-6b1dd5fd79c7ab7dd8acac88}"
+
 APP_LISTEN_PORT="${PORT:-8888}"
 [[ "$APP_LISTEN_PORT" =~ ^[0-9]+$ ]] && (( APP_LISTEN_PORT > 0 && APP_LISTEN_PORT < 65536 )) || { echo 'PORT must be 1-65535'; exit 1; }
 
@@ -32,4 +41,5 @@ fi
 echo "Starting HMDA Mortgage Intelligence on 0.0.0.0:$APP_LISTEN_PORT"
 echo "Reports: ${HMDA_REPORT_V2_DIR:-auto-detected from Dataset mounts}"
 echo "Model API: ${HMDA_MODEL_API_ID:-unset}"
+echo "Traces: agent_experiment_$DOMINO_APP_ID"
 exec "$PYTHON" -m uvicorn backend.main:app --host 0.0.0.0 --port "$APP_LISTEN_PORT"

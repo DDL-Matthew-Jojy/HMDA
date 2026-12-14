@@ -24,6 +24,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from backend.analyst import Question, answer
 from backend.data_service import DataUnavailable
+from backend.tracing import tracing_status
 from backend.llm_provider import provider_status
 from backend.reports_v2 import Reports
 
@@ -60,7 +61,8 @@ def create_agent_app(reports=None):
 
     @app.get('/api/analyst/status')
     def status():
-        return {'available': True, **provider_status(), 'max_steps': 6, 'read_only': True}
+        return {'available': True, **provider_status(), 'max_steps': 6,
+                'read_only': True, **tracing_status()}
 
     @app.post('/api/analyst')
     def analyst(question: Question):

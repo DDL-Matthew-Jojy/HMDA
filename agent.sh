@@ -6,6 +6,12 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 if [[ -d .venv/bin ]]; then export PATH="$PWD/.venv/bin:$PATH"; fi
 PYTHON="${HMDA_PYTHON:-python}"
 
+# Route this Agent deployment's traces to its own Performance tab. See the
+# same block in app.sh: domino.agents' is_agent() reads exactly these two
+# variables, and Domino does not set them.
+export DOMINO_AGENT_IS_PROD="${DOMINO_AGENT_IS_PROD:-true}"
+export DOMINO_APP_ID="${DOMINO_APP_ID:-6b2065c879c7ab7dd8acc206}"
+
 PORT_TO_BIND="${PORT:-8888}"
 [[ "$PORT_TO_BIND" =~ ^[0-9]+$ ]] && (( PORT_TO_BIND > 0 && PORT_TO_BIND < 65536 )) \
   || { echo 'PORT must be 1-65535'; exit 1; }
@@ -19,5 +25,6 @@ PORT_TO_BIND="${PORT:-8888}"
   || { echo 'Published reports unavailable. Mount the HMDA-Loan-Analysis Dataset on this Agent.'; exit 1; }
 
 echo "Starting HMDA analyst agent on 0.0.0.0:$PORT_TO_BIND"
+echo "Traces: agent_experiment_$DOMINO_APP_ID"
 echo "Provider: $("$PYTHON" -c 'from backend.llm_provider import provider_status; print(provider_status()["provider_label"])')"
 exec "$PYTHON" -m uvicorn backend.agent_service:app --host 0.0.0.0 --port "$PORT_TO_BIND"

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 import os
+import sys
 
 _TRACE_ACTIVE = ContextVar('hmda_trace_active', default=False)
 
@@ -33,6 +34,38 @@ def ensure_experiment():
     except Exception:
         return False
     return True
+
+
+_last_error = None
+
+
+def _note(message):
+    """Record and print why tracing degraded. Silent fallback hid a dead
+    pipeline for days: the decorator ran, no span was ever stored."""
+    global _last_error
+    _last_error = message
+    print(f'[hmda-tracing] {message}', file=sys.stderr, flush=True)
+
+
+def tracing_status():
+    """Reportable tracing state, safe to expose on a status endpoint."""
+    if os.getenv('HMDA_DISABLE_DOMINO_TRACING') == '1':
+        return {'tracing': 'disabled', 'destination': None, 'error': None}
+    try:
+        from domino.agents.tracing._util import is_agent, get_running_agent_experiment_name
+    except Exception as exc:
+        return {'tracing': 'unavailable', 'destination': None,
+                'error': f'{type(exc).__name__}: {exc}'}
+    if is_agent():
+        return {'tracing': 'deployment', 'destination': get_running_agent_experiment_name(),
+                'error': _last_error}
+    if EXPERIMENT:
+        return {'tracing': 'experiment', 'destination': EXPERIMENT, 'error': _last_error}
+    # Neither routing applies, so spans would be emitted against experiment 0
+    # and dropped. Say so rather than report tracing as healthy.
+    return {'tracing': 'unrouted', 'destination': None,
+            'error': 'Set DOMINO_AGENT_IS_PROD=true and DOMINO_APP_ID for a deployment, '
+                     'or HMDA_TRACE_EXPERIMENT for a Workspace or Job.'}
 
 
 def _load_add_tracing():
@@ -81,7 +114,8 @@ def trace_agent_call(execute):
         return execute()
     try:
         add_tracing = _load_add_tracing()
-    except Exception:
+    except Exception as exc:
+        _note(f'domino.agents.tracing unavailable, running untraced: {type(exc).__name__}: {exc}')
         return execute()
 
     ensure_experiment()
@@ -100,7 +134,8 @@ def trace_agent_call(execute):
     try:
         traced = add_tracing(name='hmda_analyst_request', span_type='AGENT')(traced_entry)
         traced()
-    except Exception:
+    except Exception as exc:
+        _note(f'trace export failed: {type(exc).__name__}: {exc}')
         if 'result' in state:
             return state['result']
         if state.get('started'):

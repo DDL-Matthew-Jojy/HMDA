@@ -29,6 +29,7 @@ from backend.analyst import Question, answer
 from backend.classifier_demo import Application, options as classifier_options, predict
 from backend.config import ROOT
 from backend.data_service import DataUnavailable
+from backend.tracing import tracing_status
 from backend.llm_provider import provider_status
 from backend.reports_v2 import DIMENSIONS, Reports
 
@@ -219,7 +220,8 @@ def create_app(service=None, reports=None):
     def analyst_status():
         if os.getenv('HMDA_ANALYST_AGENT_URL'):
             return _request_agent('api/analyst/status')
-        return {'available': True, **provider_status(), 'max_steps': 6, 'read_only': True}
+        return {'available': True, **provider_status(), 'max_steps': 6,
+                'read_only': True, **tracing_status()}
 
     @app.get('/api/analyst/disclosure')
     def analyst_disclosure():
