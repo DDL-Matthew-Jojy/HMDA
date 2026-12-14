@@ -6,19 +6,23 @@ import os
 _TRACE_ACTIVE = ContextVar('hmda_trace_active', default=False)
 
 
-EXPERIMENT = os.getenv('HMDA_TRACE_EXPERIMENT', 'HMDA Analyst Agent')
+# Pin an experiment only when one is named explicitly, and never by default.
+# A deployed Domino App auto-creates `agent_experiment_<app_id>` and its
+# Performance tab reads from that experiment alone, so calling set_experiment()
+# here sends every production trace to a custom experiment and leaves the
+# Performance tab empty. Workspaces and Jobs have no such routing and would
+# otherwise emit against experiment 0, whose artifact location rejects spans
+# and drops them with a 404 that surfaces only as a warning - tracing looks
+# enabled while recording nothing. So they set HMDA_TRACE_EXPERIMENT and land
+# in the Experiments UI; the App sets nothing and lands in its Performance tab.
+EXPERIMENT = os.getenv('HMDA_TRACE_EXPERIMENT') or None
 _experiment_ready = False
 
 
 def ensure_experiment():
-    """Point tracing at a named experiment, creating it if absent.
-
-    Without this the SDK emits spans against experiment 0, whose artifact
-    location does not accept them, and every trace is dropped with a 404 that
-    only shows up as a warning - tracing looks enabled while recording nothing.
-    """
+    """Pin the named experiment, creating it if absent; no-op when unnamed."""
     global _experiment_ready
-    if _experiment_ready:
+    if _experiment_ready or not EXPERIMENT:
         return True
     try:
         import mlflow

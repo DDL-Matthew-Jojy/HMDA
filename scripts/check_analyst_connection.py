@@ -1,8 +1,14 @@
 """Explicit live inference check; consumes provider API tokens, never writes artifacts."""
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+# This runs in a Workspace or Job, which has none of the App's automatic trace
+# routing. Naming the experiment sends the trace to the Experiments UI; leaving
+# it unset would emit against experiment 0, which rejects the spans.
+os.environ.setdefault('HMDA_TRACE_EXPERIMENT', 'HMDA Analyst Agent')
 
 from backend.analyst import Question, answer
 from backend.data_service import DataService
