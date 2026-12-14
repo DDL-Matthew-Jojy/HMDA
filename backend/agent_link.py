@@ -22,7 +22,7 @@ from backend.model_api import runtime_token
 DEFAULT_AGENT_ID = '6b2065c879c7ab7dd8acc206'
 _TTL = 60
 _lock = threading.Lock()
-_cached = {'base': None, 'fetched': 0.0, 'error': None}
+_cached = {'base': None, 'fetched': 0.0, 'error': None, 'woke': 0.0}
 
 
 def agent_id():
@@ -49,7 +49,31 @@ def _resolve(identifier):
     url = (product.get('runningAppUrl') or '').strip()
     if not url:
         return None, f'Agent is {status} but reports no URL.'
+    if status == 'Sleeping':
+        _wake(identifier, product, host, token)
     return url.rstrip('/') + '/', None
+
+
+def _wake(identifier, product, host, token):
+    """Ask a parked agent to come back, at most once a minute.
+
+    A sleeping agent answers the browser with Domino's own HTML rather than
+    the analyst's JSON, so the question falls back to this app and its trace
+    leaves the agent's Performance tab. Waking is best effort: the answer
+    still works either way, it is only attributed to the wrong deployment.
+    """
+    now = time.monotonic()
+    if now - _cached.get('woke', 0.0) < 60:
+        return
+    _cached['woke'] = now
+    try:
+        requests.post(f'{host}/v4/modelProducts/{identifier}/start',
+                      headers={'Authorization': f'Bearer {token}'},
+                      json={'hardwareTierId': product.get('hardwareTierId'),
+                            'environmentId': product.get('environmentId'),
+                            'externalVolumeMounts': []}, timeout=8)
+    except Exception:
+        pass
 
 
 def agent_base():

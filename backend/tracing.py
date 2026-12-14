@@ -3,8 +3,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import os
 import sys
-import threading
-import time
 
 _TRACE_ACTIVE = ContextVar('hmda_trace_active', default=False)
 
@@ -68,45 +66,6 @@ def tracing_status():
     return {'tracing': 'unrouted', 'destination': None,
             'error': 'Set DOMINO_AGENT_IS_PROD=true and DOMINO_APP_ID for a deployment, '
                      'or HMDA_TRACE_EXPERIMENT for a Workspace or Job.'}
-
-
-def _agent_id():
-    """The Agent this analyst reports as, or None when not deployment-traced."""
-    if os.getenv('DOMINO_AGENT_IS_PROD', '').lower() != 'true':
-        return None
-    return os.getenv('DOMINO_APP_ID') or None
-
-
-def _stamp_agent_id(trace_id, agent_id):
-    """Re-tag a finished trace with the Agent's id.
-
-    Domino's MLflow proxy overwrites `mlflow.domino.*` tags at export with the
-    ids of the container that emitted the trace, so a trace from the App's
-    analyst lands tagged with the App. The Agent's Performance tab queries
-    `tags.mlflow.domino.app_id = <agent id>`, which excludes it. Setting the tag
-    during the trace does not survive export; setting it afterwards does.
-
-    Runs off the request thread because the trace exports asynchronously, so
-    the tag write has to be retried and must not add latency to the answer.
-    """
-    def write():
-        from mlflow.tracking import MlflowClient
-        client = MlflowClient()
-        for attempt in range(6):
-            try:
-                client.set_trace_tag(trace_id, 'mlflow.domino.app_id', agent_id)
-                return
-            except Exception as exc:
-                if attempt == 5:
-                    _note(f'could not tag trace {trace_id} as agent {agent_id}: '
-                          f'{type(exc).__name__}: {exc}')
-                    return
-                time.sleep(1.0)
-
-    try:
-        threading.Thread(target=write, name='hmda-trace-tag', daemon=True).start()
-    except Exception as exc:
-        _note(f'could not start trace tagging thread: {type(exc).__name__}: {exc}')
 
 
 def _load_add_tracing():
@@ -189,9 +148,6 @@ def trace_agent_call(execute):
         if state.get('started'):
             raise
         return execute()
-    agent_id = _agent_id()
-    if agent_id and state.get('trace_id'):
-        _stamp_agent_id(state['trace_id'], agent_id)
     return state['result']
 
 

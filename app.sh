@@ -11,15 +11,12 @@ PYTHON="${HMDA_PYTHON:-python}"
 # page calls this; there is no local model and no fallback.
 export HMDA_MODEL_API_ID="${HMDA_MODEL_API_ID:-6b177804974c7f6cdf69e37a}"
 
-# The analyst is the hmda-analyst Agent deployment; this App is its front end.
-# Analyst calls therefore belong in the Agent's Performance tab, so this is the
-# Agent's id, not the App's. domino.agents' init_tracing() pins
-# `agent_experiment_<DOMINO_APP_ID>` only when is_agent() is true, and is_agent()
-# reads exactly these two variables. Domino does not set them for us; without
-# them every span is emitted against experiment 0, whose artifact location
-# rejects it, so tracing looks enabled and records nothing.
-export DOMINO_AGENT_IS_PROD="${DOMINO_AGENT_IS_PROD:-true}"
-export DOMINO_APP_ID="${DOMINO_APP_ID:-6b2065c879c7ab7dd8acc206}"
+# The Analyst page sends questions to the hmda-analyst Agent, which traces them
+# in its own Performance tab. This App answers only when the agent cannot be
+# reached, and those answers are traced here, in the named experiment v1 used.
+# A deployment that pins an experiment opts out of Domino's agent routing, which
+# is correct: this App is not the Agent and should not report as one.
+export HMDA_TRACE_EXPERIMENT="${HMDA_TRACE_EXPERIMENT:-HMDA Analyst Agent}"
 
 APP_LISTEN_PORT="${PORT:-8888}"
 [[ "$APP_LISTEN_PORT" =~ ^[0-9]+$ ]] && (( APP_LISTEN_PORT > 0 && APP_LISTEN_PORT < 65536 )) || { echo 'PORT must be 1-65535'; exit 1; }
@@ -42,5 +39,5 @@ fi
 echo "Starting HMDA Mortgage Intelligence on 0.0.0.0:$APP_LISTEN_PORT"
 echo "Reports: ${HMDA_REPORT_V2_DIR:-auto-detected from Dataset mounts}"
 echo "Model API: ${HMDA_MODEL_API_ID:-unset}"
-echo "Traces: agent_experiment_$DOMINO_APP_ID"
+echo "Traces: experiment \"$HMDA_TRACE_EXPERIMENT\" (agent answers trace in the agent)"
 exec "$PYTHON" -m uvicorn backend.main:app --host 0.0.0.0 --port "$APP_LISTEN_PORT"

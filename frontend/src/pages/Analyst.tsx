@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Notice, Panel, State } from '../components/UI'
 import { useApi } from '../lib/api'
 
-type Turn = {question:string, result?:any, error?:string, via?:string}
+type Turn = {question:string, result?:any, error?:string, via?:string, reasons?:string[]}
 
 /** Where to send the question, best first.
  *  The agent deployment comes first on purpose: a question answered there
@@ -27,20 +27,20 @@ export function Analyst({embedded=false,context='overview'}:{embedded?:boolean,c
   setTurns(t=>[...t,{question:text}])
   try{
    const targets=await analystTargets()
-   let data:any=null,via='',failure:Error|null=null
+   let data:any=null,via='',failure:Error|null=null;const reasons:string[]=[]
    for(const target of targets){
     try{
      const response=await fetch(target.url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,history:turns.slice(-6).map(t=>t.question)}),signal:AbortSignal.timeout(150000)})
      // Domino's proxy answers an unroutable path with its own HTML shell, so a
      // non-JSON body means we never reached the analyst. Try the next target.
-     if(!(response.headers.get('content-type')||'').includes('application/json'))throw new Error('Analyst endpoint did not return JSON.')
+     if(!(response.headers.get('content-type')||'').includes('application/json'))throw new Error(`HTTP ${response.status}, ${response.headers.get('content-type')||'no content-type'} (not the analyst)`)
      const body=await response.json()
      if(!response.ok)throw new Error(body.error?.message||'Analyst unavailable. Try a supported aggregate question.')
      data=body;via=target.via;break
-    }catch(e){failure=e instanceof Error?e:new Error('Request failed')}
+    }catch(e){failure=e instanceof Error?e:new Error('Request failed');reasons.push(`${target.via}: ${failure.message}`)}
    }
    if(!data)throw failure||new Error('Request failed')
-   setTurns(t=>[...t.slice(0,-1),{question:text,result:data,via}])
+   setTurns(t=>[...t.slice(0,-1),{question:text,result:data,via,reasons}])
   }catch(e){setTurns(t=>[...t.slice(0,-1),{question:text,error:e instanceof Error?e.message:'Request failed'}])}
   finally{setLoading(false)}
  }
@@ -50,7 +50,7 @@ export function Analyst({embedded=false,context='overview'}:{embedded?:boolean,c
  {status.data?.provider==='openai'&&<Notice>Your question and aggregate tool results are sent to OpenAI. Individual records never are. The API key stays on the server. Full detail is in “What leaves this deployment” below.</Notice>}
  {turns.length===0&&<p className="analyst-intro">Start with a question below, or ask your own. Answers include the supporting evidence. Questions use explicit years; page filters are not automatically applied.</p>}
  <div className="analyst-examples">{examples.map(q=><button key={q} disabled={loading} onClick={()=>ask(q)}>{q}</button>)}</div>
- <div aria-live="polite" aria-busy={loading}>{turns.map((t,i)=><article className="analyst-turn" key={i}><span className="speaker">You</span><h3>{t.question}</h3>{t.error?<p role="alert">{t.error}</p>:t.result?<><span className="speaker assistant-speaker">Analyst</span><p className="analyst-answer">{t.result.answer}</p>{t.result.mode&&<p>{t.result.mode}</p>}{t.result.trace&&<details><summary>Agent activity ({t.result.steps} steps)</summary><ol>{t.result.trace.map((step:any,i:number)=><li key={i}>{step.action}: {step.tool?.name || step.evidence_ids?.join(', ') || 'Stopped'} — {step.status}{step.evidence_id&&` [${step.evidence_id}]`}{step.error&&<p role="alert">{step.error}</p>}</li>)}</ol></details>}{t.result.source&&<p><strong>Evidence:</strong> {t.result.source}</p>}{t.via&&<p className="muted">{t.via==='agent'?'Answered by the hmda-analyst agent deployment. Traced in its Performance tab.':'Answered in this app. The agent deployment was unreachable, so this call is traced against the app.'}</p>}{t.result.evidence&&<details><summary>Supporting evidence</summary><pre>{JSON.stringify(t.result.evidence,null,2)}</pre></details>}<p>{t.result.target_note}</p><p className="muted">{t.result.limitations}</p></>:<p role="status">Reading aggregate evidence…</p>}</article>)}</div>
+ <div aria-live="polite" aria-busy={loading}>{turns.map((t,i)=><article className="analyst-turn" key={i}><span className="speaker">You</span><h3>{t.question}</h3>{t.error?<p role="alert">{t.error}</p>:t.result?<><span className="speaker assistant-speaker">Analyst</span><p className="analyst-answer">{t.result.answer}</p>{t.result.mode&&<p>{t.result.mode}</p>}{t.result.trace&&<details><summary>Agent activity ({t.result.steps} steps)</summary><ol>{t.result.trace.map((step:any,i:number)=><li key={i}>{step.action}: {step.tool?.name || step.evidence_ids?.join(', ') || 'Stopped'} — {step.status}{step.evidence_id&&` [${step.evidence_id}]`}{step.error&&<p role="alert">{step.error}</p>}</li>)}</ol></details>}{t.result.source&&<p><strong>Evidence:</strong> {t.result.source}</p>}{t.via&&<p className="muted">{t.via==='agent'?'Answered by the hmda-analyst agent deployment. Traced in its Performance tab.':'Answered in this app. The agent deployment was unreachable, so this call is traced against the app.'}</p>}{t.reasons&&t.reasons.length>0&&<details><summary>Why the agent was not used</summary><ul>{t.reasons.map((r,i)=><li key={i}>{r}</li>)}</ul></details>}{t.result.evidence&&<details><summary>Supporting evidence</summary><pre>{JSON.stringify(t.result.evidence,null,2)}</pre></details>}<p>{t.result.target_note}</p><p className="muted">{t.result.limitations}</p></>:<p role="status">Reading aggregate evidence…</p>}</article>)}</div>
  <form className="analyst-compose" onSubmit={e=>{e.preventDefault();ask(message)}}><label htmlFor="analyst-question">Your aggregate question</label><textarea id="analyst-question" value={message} maxLength={2000} onChange={e=>setMessage(e.target.value)} placeholder="Ask about these results…"/><button disabled={loading||!message.trim()} type="submit">{loading?'Reading evidence…':'Ask analyst'}</button></form>
  <p className="analyst-footnote">Aggregate research only. Do not enter personal or confidential information.</p></Panel>
  {!embedded&&<Disclosure/>}</div>
