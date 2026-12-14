@@ -28,6 +28,11 @@ _lock = threading.Lock()
 _cached = {'token': None, 'fetched': 0.0}
 
 
+def runtime_token():
+    """The short-lived runtime token, for other modules that call Domino."""
+    return _token()
+
+
 def endpoint_url():
     model_id = os.getenv('HMDA_MODEL_API_ID', '').strip()
     host = os.getenv('HMDA_MODEL_API_HOST', os.getenv('DOMINO_URL', '')).strip().rstrip('/')

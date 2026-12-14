@@ -29,6 +29,7 @@ from backend.analyst import Question, answer
 from backend.classifier_demo import Application, options as classifier_options, predict
 from backend.config import ROOT
 from backend.data_service import DataUnavailable
+from backend.agent_link import agent_base
 from backend.tracing import tracing_status
 from backend.llm_provider import provider_status
 from backend.reports_v2 import DIMENSIONS, Reports
@@ -222,6 +223,13 @@ def create_app(service=None, reports=None):
             return _request_agent('api/analyst/status')
         return {'available': True, **provider_status(), 'max_steps': 6,
                 'read_only': True, **tracing_status()}
+
+    @app.get('/api/analyst/agent')
+    def analyst_agent():
+        # The browser calls the agent directly so the question executes inside
+        # the Agent deployment and is traced there. See backend/agent_link.
+        base, error = agent_base()
+        return {'base': base, 'available': bool(base), 'error': error}
 
     @app.get('/api/analyst/disclosure')
     def analyst_disclosure():

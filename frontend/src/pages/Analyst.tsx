@@ -2,7 +2,22 @@ import { useState } from 'react'
 import { Notice, Panel, State } from '../components/UI'
 import { useApi } from '../lib/api'
 
-type Turn = {question:string, result?:any, error?:string}
+type Turn = {question:string, result?:any, error?:string, via?:string}
+
+/** Where to send the question, best first.
+ *  The agent deployment comes first on purpose: a question answered there
+ *  executes inside the Agent, so its trace lands in the Agent's Performance
+ *  tab. The app's own endpoint stays as a fallback so the page keeps working
+ *  if the agent is stopped or unreachable - it just traces against the app. */
+async function analystTargets():Promise<{url:string,via:string}[]>{
+ const own={url:new URL('api/analyst',document.baseURI).toString(),via:'app'}
+ try{
+  const response=await fetch(new URL('api/analyst/agent',document.baseURI),{signal:AbortSignal.timeout(10000)})
+  const data=await response.json()
+  if(data?.base)return [{url:new URL('api/analyst',new URL(data.base,location.origin)).toString(),via:'agent'},own]
+ }catch{/* fall through to the app's own analyst */}
+ return [own]
+}
 export function Analyst({embedded=false,context='overview'}:{embedded?:boolean,context?:string}){
  const [message,setMessage]=useState(''),[turns,setTurns]=useState<Turn[]>([]),[loading,setLoading]=useState(false)
  const status=useApi('analyst/status')
@@ -11,10 +26,21 @@ export function Analyst({embedded=false,context='overview'}:{embedded?:boolean,c
   setLoading(true);setMessage('')
   setTurns(t=>[...t,{question:text}])
   try{
-   const response=await fetch(new URL('api/analyst',document.baseURI),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,history:turns.slice(-6).map(t=>t.question)}),signal:AbortSignal.timeout(150000)})
-   const data=await response.json()
-   if(!response.ok)throw new Error(data.error?.message||'Analyst unavailable. Try a supported aggregate question.')
-   setTurns(t=>[...t.slice(0,-1),{question:text,result:data}])
+   const targets=await analystTargets()
+   let data:any=null,via='',failure:Error|null=null
+   for(const target of targets){
+    try{
+     const response=await fetch(target.url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,history:turns.slice(-6).map(t=>t.question)}),signal:AbortSignal.timeout(150000)})
+     // Domino's proxy answers an unroutable path with its own HTML shell, so a
+     // non-JSON body means we never reached the analyst. Try the next target.
+     if(!(response.headers.get('content-type')||'').includes('application/json'))throw new Error('Analyst endpoint did not return JSON.')
+     const body=await response.json()
+     if(!response.ok)throw new Error(body.error?.message||'Analyst unavailable. Try a supported aggregate question.')
+     data=body;via=target.via;break
+    }catch(e){failure=e instanceof Error?e:new Error('Request failed')}
+   }
+   if(!data)throw failure||new Error('Request failed')
+   setTurns(t=>[...t.slice(0,-1),{question:text,result:data,via}])
   }catch(e){setTurns(t=>[...t.slice(0,-1),{question:text,error:e instanceof Error?e.message:'Request failed'}])}
   finally{setLoading(false)}
  }
@@ -24,7 +50,7 @@ export function Analyst({embedded=false,context='overview'}:{embedded?:boolean,c
  {status.data?.provider==='openai'&&<Notice>Your question and aggregate tool results are sent to OpenAI. Individual records never are. The API key stays on the server. Full detail is in “What leaves this deployment” below.</Notice>}
  {turns.length===0&&<p className="analyst-intro">Start with a question below, or ask your own. Answers include the supporting evidence. Questions use explicit years; page filters are not automatically applied.</p>}
  <div className="analyst-examples">{examples.map(q=><button key={q} disabled={loading} onClick={()=>ask(q)}>{q}</button>)}</div>
- <div aria-live="polite" aria-busy={loading}>{turns.map((t,i)=><article className="analyst-turn" key={i}><span className="speaker">You</span><h3>{t.question}</h3>{t.error?<p role="alert">{t.error}</p>:t.result?<><span className="speaker assistant-speaker">Analyst</span><p className="analyst-answer">{t.result.answer}</p>{t.result.mode&&<p>{t.result.mode}</p>}{t.result.trace&&<details><summary>Agent activity ({t.result.steps} steps)</summary><ol>{t.result.trace.map((step:any,i:number)=><li key={i}>{step.action}: {step.tool?.name || step.evidence_ids?.join(', ') || 'Stopped'} — {step.status}{step.evidence_id&&` [${step.evidence_id}]`}{step.error&&<p role="alert">{step.error}</p>}</li>)}</ol></details>}{t.result.source&&<p><strong>Evidence:</strong> {t.result.source}</p>}{t.result.evidence&&<details><summary>Supporting evidence</summary><pre>{JSON.stringify(t.result.evidence,null,2)}</pre></details>}<p>{t.result.target_note}</p><p className="muted">{t.result.limitations}</p></>:<p role="status">Reading aggregate evidence…</p>}</article>)}</div>
+ <div aria-live="polite" aria-busy={loading}>{turns.map((t,i)=><article className="analyst-turn" key={i}><span className="speaker">You</span><h3>{t.question}</h3>{t.error?<p role="alert">{t.error}</p>:t.result?<><span className="speaker assistant-speaker">Analyst</span><p className="analyst-answer">{t.result.answer}</p>{t.result.mode&&<p>{t.result.mode}</p>}{t.result.trace&&<details><summary>Agent activity ({t.result.steps} steps)</summary><ol>{t.result.trace.map((step:any,i:number)=><li key={i}>{step.action}: {step.tool?.name || step.evidence_ids?.join(', ') || 'Stopped'} — {step.status}{step.evidence_id&&` [${step.evidence_id}]`}{step.error&&<p role="alert">{step.error}</p>}</li>)}</ol></details>}{t.result.source&&<p><strong>Evidence:</strong> {t.result.source}</p>}{t.via&&<p className="muted">{t.via==='agent'?'Answered by the hmda-analyst agent deployment. Traced in its Performance tab.':'Answered in this app. The agent deployment was unreachable, so this call is traced against the app.'}</p>}{t.result.evidence&&<details><summary>Supporting evidence</summary><pre>{JSON.stringify(t.result.evidence,null,2)}</pre></details>}<p>{t.result.target_note}</p><p className="muted">{t.result.limitations}</p></>:<p role="status">Reading aggregate evidence…</p>}</article>)}</div>
  <form className="analyst-compose" onSubmit={e=>{e.preventDefault();ask(message)}}><label htmlFor="analyst-question">Your aggregate question</label><textarea id="analyst-question" value={message} maxLength={2000} onChange={e=>setMessage(e.target.value)} placeholder="Ask about these results…"/><button disabled={loading||!message.trim()} type="submit">{loading?'Reading evidence…':'Ask analyst'}</button></form>
  <p className="analyst-footnote">Aggregate research only. Do not enter personal or confidential information.</p></Panel>
  {!embedded&&<Disclosure/>}</div>
