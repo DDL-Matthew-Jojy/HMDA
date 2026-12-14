@@ -117,12 +117,13 @@ function turn(who,text,cls){const d=document.createElement('div');d.className='t
  d.innerHTML='<div class="who '+(cls||'')+'"></div><div class="bubble"></div>';
  d.querySelector('.who').textContent=who;d.querySelector('.bubble').textContent=text;log.appendChild(d);
  window.scrollTo(0,document.body.scrollHeight);return d;}
+const BASE=(location.pathname.endsWith('/')?location.pathname:location.pathname+'/');
 const history=[];
 f.addEventListener('submit',async e=>{e.preventDefault();
  const text=q.value.trim();if(!text)return;q.value='';b.disabled=true;
  turn('You',text,'you');const pending=turn('Agent','Reading the reports...');
  try{
-  const r=await fetch('api/analyst',{method:'POST',headers:{'Content-Type':'application/json'},
+  const r=await fetch(BASE+'api/analyst',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({message:text,history:history.slice(-6)})});
   const d=await r.json();
   pending.querySelector('.bubble').textContent=d.answer||'No answer returned.';
