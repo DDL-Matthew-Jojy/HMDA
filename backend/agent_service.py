@@ -20,7 +20,7 @@ import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from backend.analyst import Question, answer
 from backend.data_service import DataUnavailable
@@ -66,7 +66,73 @@ def create_agent_app(reports=None):
     def analyst(question: Question):
         return answer(rep, question)
 
+    @app.get('/', response_class=HTMLResponse)
+    def index():
+        """A chat page, so the agent is usable on its own URL.
+
+        Domino's internal app-to-app routing does not reach an Agent
+        deployment, so the agent cannot rely on the main application to drive
+        it. Serving its own page keeps every question inside this deployment,
+        which is also what puts the traces on its dashboard.
+        """
+        return PAGE
+
     return app
 
+
+PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HMDA Analyst Agent</title>
+<style>
+ :root{--ink:#373737;--muted:#777384;--line:#E3E1E8;--accent:#FF6543}
+ *{box-sizing:border-box}
+ body{margin:0;font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;color:var(--ink);background:#fff}
+ main{max-width:760px;margin:0 auto;padding:32px 20px 120px}
+ h1{font-size:22px;margin:0 0 4px}
+ p.sub{color:var(--muted);margin:0 0 24px;font-size:14px}
+ .turn{margin:20px 0}
+ .who{font:12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.04em;color:var(--muted);margin-bottom:6px}
+ .you{color:var(--accent)}
+ .bubble{white-space:pre-wrap}
+ .cite{margin-top:10px;font-size:13px;color:var(--muted)}
+ form{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid var(--line);padding:14px 20px}
+ .row{max-width:760px;margin:0 auto;display:flex;gap:10px}
+ input{flex:1;padding:11px 13px;border:1px solid var(--line);border-radius:6px;font:inherit}
+ button{padding:11px 20px;border:0;border-radius:6px;background:var(--accent);color:#fff;font:inherit;cursor:pointer}
+ button:disabled{opacity:.5;cursor:default}
+</style></head><body>
+<main>
+ <h1>HMDA analyst agent</h1>
+ <p class="sub">Answers from the published 2025 holdout reports, with the evidence it read. Aggregate research only: it does not score applicants.</p>
+ <div id="log"></div>
+</main>
+<form id="f"><div class="row">
+ <input id="q" autocomplete="off" placeholder="How does the model perform across race groups?" required>
+ <button id="b">Ask</button>
+</div></form>
+<script>
+const log=document.getElementById('log'),f=document.getElementById('f'),q=document.getElementById('q'),b=document.getElementById('b');
+function turn(who,text,cls){const d=document.createElement('div');d.className='turn';
+ d.innerHTML='<div class="who '+(cls||'')+'"></div><div class="bubble"></div>';
+ d.querySelector('.who').textContent=who;d.querySelector('.bubble').textContent=text;log.appendChild(d);
+ window.scrollTo(0,document.body.scrollHeight);return d;}
+const history=[];
+f.addEventListener('submit',async e=>{e.preventDefault();
+ const text=q.value.trim();if(!text)return;q.value='';b.disabled=true;
+ turn('You',text,'you');const pending=turn('Agent','Reading the reports...');
+ try{
+  const r=await fetch('api/analyst',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({message:text,history:history.slice(-6)})});
+  const d=await r.json();
+  pending.querySelector('.bubble').textContent=d.answer||'No answer returned.';
+  const cites=(d.citations||[]).map(c=>c.tool).join(', ');
+  if(cites){const c=document.createElement('div');c.className='cite';
+   c.textContent='Evidence: '+cites;pending.appendChild(c);}
+  history.push(text);
+ }catch(err){pending.querySelector('.bubble').textContent='The agent could not be reached.';}
+ b.disabled=false;q.focus();});
+</script></body></html>
+"""
 
 app = create_agent_app()

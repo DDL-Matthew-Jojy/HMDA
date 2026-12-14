@@ -23,7 +23,6 @@ if str(ROOT) not in sys.path:
 
 DEFAULT_DATASET = os.getenv('HMDA_DATASET_NAME', 'HMDA-Loan-Analysis')
 DEFAULT_MODEL_API = os.getenv('HMDA_MODEL_API_NAME', 'hmda-denial-lightgbm')
-DEFAULT_AGENT_API = os.getenv('HMDA_AGENT_API_NAME', 'hmda-analyst-agent')
 
 
 def client():
@@ -188,36 +187,6 @@ def publish_endpoint(args):
     return result
 
 
-def publish_agent(args):
-    """Publish the registered analyst agent as a Model API, its own deployment.
-
-    The registry route, not the file route. A Model API cannot mount the Domino
-    Dataset, so the agent's evidence travels with the registered version as
-    MLflow artifacts (`scripts/register_agent.py`) rather than as a second copy
-    of published evidence committed to Git.
-    """
-    project = os.environ['DOMINO_PROJECT_ID']
-    payload = {'projectId': project, 'name': args.name,
-               'description': args.description,
-               'registeredModelName': args.registered_model_name,
-               'registeredModelVersion': args.registered_model_version}
-    if args.environment_id:
-        payload['environmentId'] = args.environment_id
-    # POST /v1/models always creates a *new* Model API, so publishing twice under
-    # one name leaves two deployments side by side in the Deployments tab with
-    # nothing to tell them apart. Add a version to the existing one instead.
-    existing = [m for m in api(f'/v4/modelManager/getModels?projectId={project}')
-                if m.get('name') == args.name]
-    if existing:
-        model_id = existing[0]['id']
-        result = api(f'/v1/models/{model_id}/versions', method='POST', payload=payload)
-        print(f'Added a version to existing Model API {model_id} ({args.name}).')
-    else:
-        result = api('/v1/models', method='POST', payload=payload)
-    print(json.dumps(result, indent=2))
-    return result
-
-
 def endpoint_status(args):
     """Model APIs in this project, with build/deploy state."""
     project = os.environ['DOMINO_PROJECT_ID']
@@ -297,18 +266,6 @@ def parser():
                           help='Publish model.py:predict instead of a registry version '
                                '(requires the file on the branch the project builds from)')
     endpoint.set_defaults(handler=publish_endpoint)
-
-    agent_api = sub.add_parser('publish-agent', help='Publish agent.py:analyst as a Model API')
-    agent_api.add_argument('--name', default=DEFAULT_AGENT_API)
-    agent_api.add_argument('--description',
-                           default='HMDA analyst agent: a bounded read-only tool loop over the '
-                                   'published 2025 holdout evidence, answering with cited '
-                                   'artifacts. Aggregate research only; scores no applicant.')
-    agent_api.add_argument('--environment-id', default=None)
-    agent_api.add_argument('--registered-model-name', default='hmda-analyst-agent')
-    agent_api.add_argument('--registered-model-version', type=int, required=True,
-                           help='Registry version to serve; register with scripts/register_agent.py')
-    agent_api.set_defaults(handler=publish_agent)
 
     endpoint_state = sub.add_parser('endpoint-status', help='Show Model API build/deploy state')
     endpoint_state.set_defaults(handler=endpoint_status)
