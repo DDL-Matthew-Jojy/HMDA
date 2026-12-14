@@ -39,11 +39,16 @@ def _resolve(identifier):
     if response.status_code != 200:
         return None, f'Agent lookup returned HTTP {response.status_code}.'
     product = response.json()
-    if product.get('status') != 'Running':
-        return None, f"Agent is {product.get('status') or 'unavailable'}."
+    # Sleeping counts as reachable: Domino parks an idle App and wakes it on
+    # the next request, and the record keeps serving the instance path. Only
+    # Running was accepted at first, which meant an idle agent silently sent
+    # every question back to the app and out of the agent's Performance tab.
+    status = product.get('status')
+    if status not in ('Running', 'Sleeping'):
+        return None, f"Agent is {status or 'unavailable'}."
     url = (product.get('runningAppUrl') or '').strip()
     if not url:
-        return None, 'Agent is running but reports no URL.'
+        return None, f'Agent is {status} but reports no URL.'
     return url.rstrip('/') + '/', None
 
 
