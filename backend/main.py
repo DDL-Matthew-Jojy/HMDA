@@ -30,6 +30,7 @@ from backend.classifier_demo import Application, options as classifier_options, 
 from backend.config import ROOT
 from backend.data_service import DataUnavailable
 from backend.agent_link import agent_base
+from backend.analyst_api import ask_analyst
 from backend.tracing import set_client_notes, tracing_status
 from backend.llm_provider import provider_status
 from backend.reports_v2 import DIMENSIONS, Reports
@@ -290,6 +291,23 @@ def create_app(service=None, reports=None):
         # v1 did it. Falling back keeps the page working when the agent is
         # down, and records why so the handoff is diagnosable from the trace.
         notes = list(question.notes)
+        # Explicit: configured by app.sh, so tests and local runs stay off the network.
+        if os.getenv('HMDA_ANALYST_API_ID'):
+            served, error = ask_analyst(question)
+            if served is not None:
+                # A Model API does not inherit the project's environment, so if
+                # its key is missing it answers from the local lookup. Prefer a
+                # worse-placed good answer over a well-placed poor one: fall
+                # back here, where the key is present, and say why.
+                degraded = (served.get('provider') == 'local'
+                            and provider_status()['provider'] != 'local')
+                if not degraded:
+                    served['served_by'] = 'analyst-api'
+                    return served
+                notes.append('analyst API has no LLM provider configured; '
+                             'set OPENAI_API_KEY and HMDA_LLM_PROVIDER on that deployment')
+            else:
+                notes.append(error or 'analyst API unavailable')
         if os.getenv('HMDA_ANALYST_AGENT_URL'):
             try:
                 served = _request_agent('api/analyst', question)

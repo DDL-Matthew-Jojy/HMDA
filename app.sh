@@ -18,6 +18,12 @@ export HMDA_MODEL_API_ID="${HMDA_MODEL_API_ID:-6b177804974c7f6cdf69e37a}"
 # is correct: this App is not the Agent and should not report as one.
 export HMDA_TRACE_EXPERIMENT="${HMDA_TRACE_EXPERIMENT:-HMDA Analyst Agent}"
 
+# The analyst served as a Domino Model API. Questions are answered in that
+# deployment, not in this container, which is the architecture the Agent
+# deployment could not provide here. A Model API is the one deployment shape an
+# App on this cluster can reach; the Classifier page calls one the same way.
+export HMDA_ANALYST_API_ID="${HMDA_ANALYST_API_ID:-6b20a8120822e667684f7e73}"
+
 # No HMDA_ANALYST_AGENT_URL. This cluster serves no app-to-app route:
 # /apps-internal/<id> is 404 for every deployment, there is no in-cluster DNS,
 # and the SDK has no agent invocation API. The Analyst tab loads the agent's
