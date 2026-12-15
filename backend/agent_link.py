@@ -53,7 +53,7 @@ def _resolve(identifier):
     candidates = []
     vanity = (product.get('vanityUrl') or '').strip()
     if vanity:
-        candidates.append((f'/apps/{vanity}/', 'agent'))
+        candidates.append((f'/apps/{vanity}?scope=project', 'agent'))
     running = (product.get('runningAppUrl') or '').strip()
     if running:
         candidates.append((running.rstrip('/') + '/', 'agent-instance'))

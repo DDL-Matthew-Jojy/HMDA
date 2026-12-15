@@ -64,6 +64,27 @@ def create_agent_app(reports=None):
         return {'available': True, **provider_status(), 'max_steps': 6,
                 'read_only': True, **tracing_status()}
 
+    @app.post('/api/where')
+    def where(report: dict):
+        """Record where this page is served and how deeply it is framed.
+
+        The app cannot reach this deployment by any URL it can construct, and
+        nothing server-side can see what the browser sees. This is logged as a
+        trace so the serving path is readable from the Experiments API instead
+        of being guessed at one deployment at a time.
+        """
+        try:
+            import mlflow
+            from domino.agents.tracing import init_tracing
+            init_tracing()
+            with mlflow.start_span(name='agent_page_location', span_type='UNKNOWN') as span:
+                span.set_inputs({k: str(report.get(k))[:300] for k in
+                                 ('href', 'framed', 'referrer', 'ancestors')})
+                span.set_outputs({'recorded': True})
+        except Exception as exc:
+            return {'recorded': False, 'error': f'{type(exc).__name__}: {exc}'}
+        return {'recorded': True}
+
     @app.post('/api/analyst')
     def analyst(question: Question):
         return answer(rep, question)
@@ -136,7 +157,17 @@ window.addEventListener('message',async e=>{
   reply({type:'hmda-analyst-answer',id:ask.id,ok:r.ok,data:await r.json()});
  }catch(err){reply({type:'hmda-analyst-answer',id:ask.id,ok:false,error:String(err&&err.message||err)})}
 });
-if(window.parent!==window){try{window.parent.postMessage({type:'hmda-analyst-ready'},location.origin)}catch(e){}}
+function announce(){
+ const seen=new Set();
+ for(const w of [window.parent,window.top]){
+  if(!w||w===window||seen.has(w))continue;seen.add(w);
+  try{w.postMessage({type:'hmda-analyst-ready'},location.origin)}catch(e){}
+ }
+}
+if(window.parent!==window){announce();setTimeout(announce,500);setTimeout(announce,2000);}
+fetch(BASE+'api/where',{method:'POST',headers:{'Content-Type':'application/json'},
+ body:JSON.stringify({href:location.href,framed:window.parent!==window,
+  referrer:document.referrer,ancestors:String(window.location.ancestorOrigins&&window.location.ancestorOrigins.length)})}).catch(()=>{});
 const history=[];
 f.addEventListener('submit',async e=>{e.preventDefault();
  const text=q.value.trim();if(!text)return;q.value='';b.disabled=true;

@@ -12,6 +12,11 @@
 type Pending = {resolve:(v:any)=>void, reject:(e:Error)=>void}
 
 let frame:HTMLIFrameElement|null=null
+/** The agent page's own window. Domino may serve it inside its own viewer
+ *  frame, so frame.contentWindow is not necessarily the agent - it may be
+ *  Domino's page, with the agent nested below it. The window that announced
+ *  itself is the one to talk to, whatever the nesting. */
+let agentWindow:Window|null=null
 let ready:Promise<void>|null=null
 const pending=new Map<string,Pending>()
 
@@ -28,30 +33,45 @@ function listen(){
  })
 }
 
-/** Load the agent page once. Rejects if it never signals ready. */
-export function connectAgent(base:string, timeoutMs=25000):Promise<void>{
+/** Load the agent page once, trying each candidate URL until one announces
+ *  itself. Only the browser can tell which of Domino's routes serves the
+ *  agent, so both are attempted rather than chosen in advance. */
+export function connectAgent(bases:string[], timeoutMs=12000):Promise<void>{
  if(ready)return ready
  listen()
- ready=new Promise<void>((resolve,reject)=>{
-  const timer=setTimeout(()=>reject(new Error(`agent page did not load within ${timeoutMs/1000}s`)),timeoutMs)
+ ready=(async()=>{
+  const failures:string[]=[]
+  for(const base of bases){
+   try{await load(base,timeoutMs);return}
+   catch(e){failures.push(`${base}: ${e instanceof Error?e.message:'failed'}`)}
+  }
+  throw new Error(failures.join(' | ')||'no agent URL to try')
+ })().catch(error=>{ready=null;agentWindow=null;if(frame){frame.remove();frame=null}throw error})
+ return ready
+}
+
+function load(base:string, timeoutMs:number):Promise<void>{
+ return new Promise<void>((resolve,reject)=>{
+  const timer=setTimeout(()=>{cleanup();reject(new Error(`no response in ${timeoutMs/1000}s`))},timeoutMs)
   const onReady=(event:MessageEvent)=>{
    if(event.origin!==location.origin)return
    if((event.data as any)?.type!=='hmda-analyst-ready')return
-   window.removeEventListener('message',onReady);clearTimeout(timer);resolve()
+   agentWindow=event.source as Window
+   clearTimeout(timer);window.removeEventListener('message',onReady);resolve()
   }
+  const cleanup=()=>{window.removeEventListener('message',onReady);if(frame){frame.remove();frame=null}}
   window.addEventListener('message',onReady)
   frame=document.createElement('iframe')
   frame.setAttribute('aria-hidden','true');frame.title='hmda-analyst agent'
   frame.style.cssText='position:absolute;width:0;height:0;border:0;left:-9999px'
   frame.src=new URL(base,location.origin).toString()
-  frame.onerror=()=>{clearTimeout(timer);reject(new Error('agent page failed to load'))}
+  frame.onerror=()=>{clearTimeout(timer);cleanup();reject(new Error('page failed to load'))}
   document.body.appendChild(frame)
- }).catch(error=>{ready=null;if(frame){frame.remove();frame=null}throw error})
- return ready
+ })
 }
 
 export function askAgent(message:string, history:string[], timeoutMs=150000):Promise<any>{
- const target=frame?.contentWindow
+ const target=agentWindow
  if(!target)return Promise.reject(new Error('agent page is not loaded'))
  const id=`${Date.now()}-${Math.random().toString(36).slice(2)}`
  return new Promise((resolve,reject)=>{

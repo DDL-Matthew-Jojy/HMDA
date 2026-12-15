@@ -13,9 +13,9 @@ type Turn = {question:string, result?:any, error?:string, via?:string, reasons?:
 async function askThroughAgent(message:string, history:string[]):Promise<any>{
  const response=await fetch(new URL('api/analyst/agent',document.baseURI),{signal:AbortSignal.timeout(10000)})
  const data=await response.json()
- const base=(data?.candidates||[])[0]?.base
- if(!base)throw new Error(data?.error||'no agent deployment available')
- await connectAgent(base)
+ const bases=(data?.candidates||[]).map((c:any)=>c.base).filter(Boolean)
+ if(!bases.length)throw new Error(data?.error||'no agent deployment available')
+ await connectAgent(bases)
  return askAgent(message,history)
 }
 
