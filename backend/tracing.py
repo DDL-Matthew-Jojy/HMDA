@@ -156,6 +156,10 @@ def trace_agent_call(execute):
             span = mlflow.get_current_active_span()
             if span is not None:
                 state['trace_id'] = span.trace_id
+            run = mlflow.active_run()
+            if run is not None:
+                state['run_id'] = run.info.run_id
+                state['experiment_id'] = run.info.experiment_id
         except Exception:
             pass
         notes = _CLIENT_NOTES.get()
@@ -184,7 +188,16 @@ def trace_agent_call(execute):
         if state.get('started'):
             raise
         return execute()
-    return state['result']
+    result = state['result']
+    # Carry the record's identifiers back with the answer. Without them an
+    # answer on screen and its trace in Experiments are two unconnected things,
+    # and a reviewer cannot get from one to the other, which is the point of
+    # recording it at all.
+    if isinstance(result, dict):
+        for key in ('trace_id', 'run_id', 'experiment_id'):
+            if state.get(key):
+                result[key] = state[key]
+    return result
 
 
 def set_span_outputs(span, outputs):
