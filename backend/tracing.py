@@ -5,6 +5,12 @@ import os
 import sys
 
 _TRACE_ACTIVE = ContextVar('hmda_trace_active', default=False)
+_CLIENT_NOTES = ContextVar('hmda_client_notes', default=())
+
+
+def set_client_notes(notes):
+    """Record why the browser fell back to this app, for the next trace."""
+    _CLIENT_NOTES.set(tuple(notes or ()))
 
 
 # Pin an experiment only when one is named explicitly, and never by default.
@@ -130,6 +136,13 @@ def trace_agent_call(execute):
                 state['trace_id'] = span.trace_id
         except Exception:
             pass
+        notes = _CLIENT_NOTES.get()
+        if notes:
+            try:
+                import mlflow
+                mlflow.update_current_trace(tags={'hmda.agent_handoff': ' | '.join(notes)[:900]})
+            except Exception:
+                pass
         token = _TRACE_ACTIVE.set(True)
         try:
             result = execute()

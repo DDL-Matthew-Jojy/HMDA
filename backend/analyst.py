@@ -37,6 +37,10 @@ class Question(BaseModel):
     model_config = ConfigDict(extra='forbid')
     message: str = Field(min_length=1, max_length=2000)
     history: list[Annotated[str, Field(max_length=2000)]] = Field(default_factory=list, max_length=6)
+    # Why the browser could not reach the agent, recorded on the trace. The
+    # handoff happens in the browser, so this is the only way its failures are
+    # visible from the server side.
+    notes: list[Annotated[str, Field(max_length=300)]] = Field(default_factory=list, max_length=4)
 
 
 def gateway_configured():

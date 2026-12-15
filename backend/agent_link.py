@@ -46,17 +46,22 @@ def _resolve(identifier):
     status = product.get('status')
     if status not in ('Running', 'Sleeping'):
         return None, f"Agent is {status or 'unavailable'}."
-    # The vanity path is what a browser actually reaches, and it is the path
-    # that produced a real agent trace when the agent's own chat page was used.
-    # runningAppUrl is the platform's UI route: it answers with Domino's HTML
-    # shell rather than the agent, and its instance id changes on every restart.
+    # Two paths can serve a Domino App and only the browser can tell which one
+    # answers: the vanity path, and the instance path the platform reports.
+    # Both are offered rather than guessed at, because picking one and being
+    # wrong is indistinguishable from the agent being down.
+    candidates = []
     vanity = (product.get('vanityUrl') or '').strip()
-    url = f'/apps/{vanity}' if vanity else (product.get('runningAppUrl') or '').strip()
-    if not url:
+    if vanity:
+        candidates.append((f'/apps/{vanity}/', 'agent'))
+    running = (product.get('runningAppUrl') or '').strip()
+    if running:
+        candidates.append((running.rstrip('/') + '/', 'agent-instance'))
+    if not candidates:
         return None, f'Agent is {status} but reports no URL.'
     if status == 'Sleeping':
         _wake(identifier, product, host, token)
-    return url.rstrip('/') + '/', None
+    return candidates, None
 
 
 def _wake(identifier, product, host, token):
@@ -84,8 +89,9 @@ def _wake(identifier, product, host, token):
 def agent_base():
     """Browser-reachable base path of the running agent, with a short cache.
 
-    Returns (base, error). A None base is not fatal: the caller answers in
-    process instead, which still works but traces against this App.
+    Returns (candidates, error), each candidate a (base, label) pair. No
+    candidate is not fatal: the caller answers in process instead, which still
+    works but traces against this App.
     """
     identifier = agent_id()
     if not identifier:

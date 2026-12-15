@@ -30,7 +30,7 @@ from backend.classifier_demo import Application, options as classifier_options, 
 from backend.config import ROOT
 from backend.data_service import DataUnavailable
 from backend.agent_link import agent_base
-from backend.tracing import tracing_status
+from backend.tracing import set_client_notes, tracing_status
 from backend.llm_provider import provider_status
 from backend.reports_v2 import DIMENSIONS, Reports
 
@@ -228,8 +228,9 @@ def create_app(service=None, reports=None):
     def analyst_agent():
         # The browser calls the agent directly so the question executes inside
         # the Agent deployment and is traced there. See backend/agent_link.
-        base, error = agent_base()
-        return {'base': base, 'available': bool(base), 'error': error}
+        candidates, error = agent_base()
+        return {'candidates': [{'base': base, 'via': via} for base, via in (candidates or [])],
+                'available': bool(candidates), 'error': error}
 
     @app.get('/api/analyst/disclosure')
     def analyst_disclosure():
@@ -275,6 +276,10 @@ def create_app(service=None, reports=None):
 
     @app.post('/api/analyst')
     def analyst(question: Question):
+        # The browser tried the agent first; if it is here, that failed. Carry
+        # the reason onto the trace so a broken handoff is diagnosable from the
+        # server instead of only from someone's screen.
+        set_client_notes(question.notes)
         if os.getenv('HMDA_ANALYST_AGENT_URL'):
             return _request_agent('api/analyst', question)
         return answer(rep, question)
