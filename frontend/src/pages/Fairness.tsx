@@ -34,11 +34,26 @@ function Standard(){
  </Panel>
 }
 
+/** "Joint" on derived_race is not a group. HMDA assigns it when the applicant
+ *  and co-applicant report different races, so a rate for it describes a mix of
+ *  people rather than anyone's experience, and it cannot be read the way the
+ *  named groups can. It is excluded from the group displays and the exclusion
+ *  is stated on screen. The published artifacts still contain it: they are the
+ *  frozen record, and the analyst still reads them. */
+const COMPOSITE_GROUPS = new Set(['Joint'])
+const named = (rows:any[]) => rows.filter((r:any)=>!COMPOSITE_GROUPS.has(r.group))
+const dropped = (rows:any[]) => rows.filter((r:any)=>COMPOSITE_GROUPS.has(r.group)).map((r:any)=>r.group)
+const CompositeNote = ({names}:{names:string[]}) => names.length
+  ? <p className="chart-note">{names.join(', ')} {names.length>1?'are':'is'} not shown: HMDA assigns {names.length>1?'these':'this'} when the applicant and co-applicant report different races, so the row describes a mix of people rather than one group. The published reports still include {names.length>1?'them':'it'}.</p>
+  : null
+
 function Measured(){
  const dimensions=useApi('dimensions')
  const [dimension,setDimension]=useState('derived_race')
  const fairness=useApi(`fairness?dimension=${dimension}`)
- const rows=(fairness.data?.rows||[]).filter((r:any)=>!r.reporting_gap)
+ const shown=(fairness.data?.rows||[]).filter((r:any)=>!r.reporting_gap)
+ const rows=named(shown)
+ const omitted=dropped(shown)
  const chart=rows.map((r:any)=>({name:r.group,false_positive_rate:r.false_positive_rate,denial_recall:r.denial_recall}))
  return <Panel title="Measured outcomes by group"
    subtitle="Error rates, calibration and treatment equality on the 2025 holdout.">
@@ -59,6 +74,7 @@ function Measured(){
      <td>{num(r.n)}</td><td>{pct(r.denial_recall)}</td><td>{pct(r.false_positive_rate)}</td>
      <td>{pct(r.false_negative_rate)}</td><td>{dec(r.calibration_ratio,2)}</td><td>{dec(r.treatment_equality_fp_over_fn,2)}</td></tr>)}
     </tbody></table></div>
+   <CompositeNote names={omitted}/>
    <p className="chart-note"><strong>False positive rate</strong> is an approved applicant the model flagged — the error that would cost someone a loan if this drove decisions. <strong>Calibration ratio</strong> compares predicted to observed risk; 1.00 is exact. <strong>Treatment equality</strong> is the ratio of false positives to false negatives within the group.</p>
   </State>
  </Panel>
@@ -68,7 +84,9 @@ function Decomposition(){
  const [dimension,setDimension]=useState('derived_race')
  const bias=useApi(`bias?dimension=${dimension}`)
  const dimensions=useApi('dimensions')
- const groups=bias.data?.rows||[]
+ const allGroups=bias.data?.rows||[]
+ const groups=named(allGroups)
+ const omittedBias=dropped(allGroups)
  return <Panel title="Does the model add disparity, or reflect it?"
    subtitle="Separating the gap already present in the data from the gap the model introduces.">
   <State request={dimensions}>
@@ -90,6 +108,7 @@ function Decomposition(){
        {g.amplification_ratio>1.25&&<span className="badge warning">above tolerance</span>}</td></tr>)}
      </tbody></table></div></>
     :<p className="chart-note">Decomposition detail for this dimension is in the published artifact.</p>}
+   <CompositeNote names={omittedBias}/>
    <p className="chart-note"><strong>Data gap</strong> is the denial-rate difference already in the historical record against the reference group, after accounting for {(bias.data?.legitimate_factors||[]).join(', ')||'legitimate factors'}. <strong>Model gap</strong> is the difference in what the model predicts for those same applications. An amplification ratio above 1.0 means the model widens a gap that was already there; the gate tolerance is 1.25×.</p>
    {bias.data?.data_vs_model_note&&<p className="chart-note">{bias.data.data_vs_model_note}</p>}
    {bias.data?.does_not_prove&&<Notice>{Array.isArray(bias.data.does_not_prove)?bias.data.does_not_prove.join(' '):bias.data.does_not_prove}</Notice>}
