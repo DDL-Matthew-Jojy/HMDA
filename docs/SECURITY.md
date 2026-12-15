@@ -215,15 +215,28 @@ Steps 1–5 and 7 are sound. Step 6 is not, today.
 
 ---
 
-## 4. The analyst serves v1 reports, not the v2 model
+## 4. What the analyst can and cannot speak for
 
-Worth stating because it is a common misreading: `backend/` is the legacy v1
-application. Its `model` and `fairness` tools read the saved v1
-gradient-boosting evaluation and audit files, validated against the 2025 sample
-by `DataService`. They are **not** the v2 LightGBM registry model, and an
-analyst answer is not evidence about the deployed scorer. The v2 evidence lives
-on the MLflow run (`run.json`, `reports/fairness.json`) and in the governance
-bundle.
+The analyst reads the **published v2 reports** under the mounted
+`HMDA-Loan-Analysis` Dataset (`reports-v2/`): `model_comparison.json`,
+`model_selection.json`, the `fairness_*` tables, `bias_*`, `interpretation.json`
+and `legal_compliance.json`. Those are the artifacts the v2 pipeline wrote, so
+an analyst answer quoting ROC-AUC 0.8187 or AUC-PR 0.5630 is quoting the
+LightGBM holdout evaluation, not a legacy file.
+
+Two boundaries still hold, and both matter to a reviewer:
+
+- **The analyst reads evaluation artifacts, it does not score.** It never loads
+  a model and never calls the scorer. It cannot tell you what the model would
+  do for an applicant; it can only report what the frozen evaluation found.
+  Scoring is the Classifier page, which calls the registered LightGBM Model API.
+- **Every number is read from an artifact, never produced by the LLM.** Tool
+  results carry the figures; the model only writes prose around them, and
+  `unverified_numbers()` rejects an answer containing a number absent from the
+  evidence it was given. See `docs/AGENT_TESTS.md`.
+
+The authoritative v2 record remains the MLflow run and the governance bundle.
+The analyst is a reader of that record, not a second source of truth.
 
 ---
 
