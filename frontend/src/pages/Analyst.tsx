@@ -42,7 +42,7 @@ export function Analyst({embedded=false,context='overview'}:{embedded?:boolean,c
 
 /** Answers the three questions a reviewer actually asks: what reaches the
  *  provider, who can access what, and what the audit trail shows. */
-function Disclosure(){
+export function Disclosure(){
  const disclosure=useApi('analyst/disclosure')
  const d=disclosure.data
  return <Panel title="What leaves this deployment"

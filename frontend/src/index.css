@@ -44,3 +44,5 @@
 .disclosure h4{font-size:11px;letter-spacing:1.1px;text-transform:uppercase;color:var(--muted);margin:0 0 10px;font-weight:650}
 .disclosure ul{margin:0;padding-left:18px;font-size:12px;line-height:1.75;color:#4a515d}
 @media(max-width:900px){.grid-two{grid-template-columns:minmax(0,1fr)}.workspace.with-analyst{grid-template-columns:minmax(0,1fr)}main{padding:24px 18px 0}.app-header{padding:0 18px}}
+
+.agent-frame{display:block;width:100%;height:calc(100dvh - 330px);min-height:540px;border:1px solid var(--line);background:#fff;margin:0 0 8px}

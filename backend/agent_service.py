@@ -108,81 +108,104 @@ PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>HMDA Analyst Agent</title>
 <style>
- :root{--ink:#373737;--muted:#777384;--line:#E3E1E8;--accent:#FF6543}
+ /* The app's own tokens and analyst classes, so this reads as the same
+    product when it is shown inside the HMDA app's Analyst tab. */
+ :root{--blue:#164f87;--line:#dce0e4;--muted:#626975}
  *{box-sizing:border-box}
- body{margin:0;font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;color:var(--ink);background:#fff}
- main{max-width:760px;margin:0 auto;padding:32px 20px 120px}
- h1{font-size:22px;margin:0 0 4px}
- p.sub{color:var(--muted);margin:0 0 24px;font-size:14px}
- .turn{margin:20px 0}
- .who{font:12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.04em;color:var(--muted);margin-bottom:6px}
- .you{color:var(--accent)}
- .bubble{white-space:pre-wrap}
- .cite{margin-top:10px;font-size:13px;color:var(--muted)}
- form{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid var(--line);padding:14px 20px}
- .row{max-width:760px;margin:0 auto;display:flex;gap:10px}
- input{flex:1;padding:11px 13px;border:1px solid var(--line);border-radius:6px;font:inherit}
- button{padding:11px 20px;border:0;border-radius:6px;background:var(--accent);color:#fff;font:inherit;cursor:pointer}
- button:disabled{opacity:.5;cursor:default}
+ body{margin:0;font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  font-size:14px;color:#242831;background:#fff}
+ main{max-width:850px;margin:0 auto;padding:24px 22px 40px}
+ p{line-height:1.65;overflow-wrap:anywhere}
+ .notice{display:flex;gap:10px;padding:12px 15px;background:#eef3f7;border-left:3px solid #9fb4c9;
+  font-size:12px;color:#465d73;line-height:1.65;margin:0 0 24px}
+ .analyst-intro{font-size:12px;color:var(--muted);line-height:1.8;margin:0}
+ .analyst-examples{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0}
+ .analyst-examples button{font-size:11px;padding:7px 9px;text-align:left;color:var(--blue);
+  border:1px solid #e0e5eb;background:#fff;border-radius:4px;cursor:pointer}
+ .analyst-examples button:hover{background:#f1f4f7}
+ .analyst-turn{padding:22px 0;border-top:1px solid var(--line)}
+ .analyst-turn h3{font-size:14px;line-height:1.6;margin:5px 0 16px}
+ .speaker{font-size:12px;font-weight:650}
+ .assistant-speaker{color:var(--blue)}
+ .analyst-answer{white-space:pre-line;border-left:2px solid var(--blue);padding-left:12px;
+  font-size:13px;line-height:1.8;margin:0}
+ .analyst-turn>p:not(.analyst-answer){font-size:11px;color:var(--muted)}
+ .analyst-compose{border-top:1px solid var(--line);padding-top:18px;margin-top:20px}
+ .analyst-compose label{font-size:12px;font-weight:550;display:block}
+ .analyst-compose textarea{resize:vertical;display:block;width:100%;min-height:85px;max-height:220px;
+  padding:12px;border:1px solid #cbd1d9;border-radius:4px;margin:10px 0;font:inherit;font-size:13px}
+ .analyst-compose button{background:var(--blue);color:#fff;border:1px solid var(--blue);border-radius:4px;
+  width:100%;font-size:12px;padding:9px 12px;cursor:pointer}
+ .analyst-compose button:disabled{opacity:.55;cursor:not-allowed}
+ .analyst-footnote{font-size:10px;color:var(--muted);line-height:1.7;margin-top:14px}
+ button:focus-visible,textarea:focus-visible{outline:3px solid #347bb8;outline-offset:3px}
 </style></head><body>
 <main>
- <h1>HMDA analyst agent</h1>
- <p class="sub">Answers from the published 2025 holdout reports, with the evidence it read. Aggregate research only: it does not score applicants.</p>
- <div id="log"></div>
+ <div class="notice">Answers come from the published 2025 holdout reports, with the evidence used for each one. Aggregate research only: no individual lending decisions.</div>
+ <p class="analyst-intro">Start with a question below, or ask your own. Answers include the supporting evidence. Questions use explicit years; page filters are not automatically applied.</p>
+ <div class="analyst-examples" id="examples"></div>
+ <div id="log" aria-live="polite"></div>
+ <form class="analyst-compose" id="f">
+  <label for="q">Your aggregate question</label>
+  <textarea id="q" maxlength="2000" placeholder="Ask about these results…"></textarea>
+  <button id="b" type="submit">Ask analyst</button>
+ </form>
+ <p class="analyst-footnote">Aggregate research only. Do not enter personal or confidential information.</p>
 </main>
-<form id="f"><div class="row">
- <input id="q" autocomplete="off" placeholder="How does the model perform across race groups?" required>
- <button id="b">Ask</button>
-</div></form>
 <script>
-const log=document.getElementById('log'),f=document.getElementById('f'),q=document.getElementById('q'),b=document.getElementById('b');
-function turn(who,text,cls){const d=document.createElement('div');d.className='turn';
- d.innerHTML='<div class="who '+(cls||'')+'"></div><div class="bubble"></div>';
- d.querySelector('.who').textContent=who;d.querySelector('.bubble').textContent=text;log.appendChild(d);
- window.scrollTo(0,document.body.scrollHeight);return d;}
+const log=document.getElementById('log'),f=document.getElementById('f'),q=document.getElementById('q'),
+ b=document.getElementById('b'),examples=document.getElementById('examples');
 const BASE=(location.pathname.endsWith('/')?location.pathname:location.pathname+'/');
-// Answer questions posted in by the HMDA app, which embeds this page hidden.
-// The app cannot fetch this API directly - every URL it can construct for this
-// deployment returns 404 - but this page reaches it with a relative path from
-// wherever Domino actually served it. Running the question here is also the
-// point: it executes in the agent, so the trace is the agent's.
-window.addEventListener('message',async e=>{
- if(e.origin!==location.origin||!e.data||e.data.type!=='hmda-analyst-ask')return;
- const ask=e.data;const reply=m=>{try{e.source.postMessage(m,e.origin)}catch(err){}};
+const history=[];
+
+function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;
+ if(text!==undefined)n.textContent=text;return n;}
+
+function turn(question){
+ const t=el('article','analyst-turn');
+ t.appendChild(el('span','speaker','You'));
+ t.appendChild(el('h3',null,question));
+ const answer=el('p','analyst-answer','Reading aggregate evidence…');
+ const who=el('span','speaker assistant-speaker','Analyst');
+ t.appendChild(who);t.appendChild(answer);log.appendChild(t);
+ t.scrollIntoView({block:'nearest'});
+ return {node:t,answer};
+}
+
+async function ask(text){
+ if(!text.trim()||b.disabled)return;
+ q.value='';b.disabled=true;b.textContent='Reading evidence…';
+ const {node,answer}=turn(text);
  try{
   const r=await fetch(BASE+'api/analyst',{method:'POST',headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({message:ask.message,history:ask.history||[]})});
-  const ct=r.headers.get('content-type')||'';
-  if(!ct.includes('application/json'))throw new Error('HTTP '+r.status+', '+ct);
-  reply({type:'hmda-analyst-answer',id:ask.id,ok:r.ok,data:await r.json()});
- }catch(err){reply({type:'hmda-analyst-answer',id:ask.id,ok:false,error:String(err&&err.message||err)})}
+   body:JSON.stringify({message:text,history:history.slice(-6)})});
+  const d=await r.json();
+  if(!r.ok)throw new Error((d.error&&d.error.message)||'Analyst unavailable. Try a supported aggregate question.');
+  answer.textContent=d.answer||'No answer returned.';
+  const cites=(d.citations||[]).map(c=>c.tool).join(', ');
+  if(cites)node.appendChild(el('p',null,'Evidence: '+cites));
+  if(d.limitations)node.appendChild(el('p',null,d.limitations));
+  history.push(text);
+ }catch(err){answer.textContent=(err&&err.message)||'The analyst could not be reached.';}
+ b.disabled=false;b.textContent='Ask analyst';q.focus();
+}
+
+['Show model performance','Show fairness groups','Explain denial recall'].forEach(text=>{
+ const button=el('button',null,text);button.type='button';
+ button.addEventListener('click',()=>ask(text));examples.appendChild(button);
 });
+f.addEventListener('submit',e=>{e.preventDefault();ask(q.value);});
+
+// Tell the HMDA app this page is up, so its Analyst tab can stop waiting.
+// Domino serves an app inside its own viewer frame, so the app may be more
+// than one level above: announce to every ancestor, not just the parent.
 function announce(){
- const seen=new Set();
  for(const w of [window.parent,window.top]){
-  if(!w||w===window||seen.has(w))continue;seen.add(w);
+  if(!w||w===window)continue;
   try{w.postMessage({type:'hmda-analyst-ready'},location.origin)}catch(e){}
  }
 }
 if(window.parent!==window){announce();setTimeout(announce,500);setTimeout(announce,2000);}
-fetch(BASE+'api/where',{method:'POST',headers:{'Content-Type':'application/json'},
- body:JSON.stringify({href:location.href,framed:window.parent!==window,
-  referrer:document.referrer,ancestors:String(window.location.ancestorOrigins&&window.location.ancestorOrigins.length)})}).catch(()=>{});
-const history=[];
-f.addEventListener('submit',async e=>{e.preventDefault();
- const text=q.value.trim();if(!text)return;q.value='';b.disabled=true;
- turn('You',text,'you');const pending=turn('Agent','Reading the reports...');
- try{
-  const r=await fetch(BASE+'api/analyst',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({message:text,history:history.slice(-6)})});
-  const d=await r.json();
-  pending.querySelector('.bubble').textContent=d.answer||'No answer returned.';
-  const cites=(d.citations||[]).map(c=>c.tool).join(', ');
-  if(cites){const c=document.createElement('div');c.className='cite';
-   c.textContent='Evidence: '+cites;pending.appendChild(c);}
-  history.push(text);
- }catch(err){pending.querySelector('.bubble').textContent='The agent could not be reached.';}
- b.disabled=false;q.focus();});
 </script></body></html>
 """
 
