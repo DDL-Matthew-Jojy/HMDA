@@ -206,6 +206,14 @@ function announce(){
  }
 }
 if(window.parent!==window){announce();setTimeout(announce,500);setTimeout(announce,2000);}
+
+// Report where Domino actually served this page. Nothing outside the browser
+// can see that: /apps/<vanity> is a client-side route in Domino's own app, so
+// every server-side probe of it answers with the shell instead of this page.
+fetch(BASE+'api/where',{method:'POST',headers:{'Content-Type':'application/json'},
+ body:JSON.stringify({href:location.href,framed:window.parent!==window,
+  referrer:document.referrer,
+  ancestors:String((location.ancestorOrigins&&location.ancestorOrigins.length)||0)})}).catch(()=>{});
 </script></body></html>
 """
 
