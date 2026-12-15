@@ -31,7 +31,8 @@ from backend.config import ROOT
 from backend.data_service import DataUnavailable
 from backend.agent_link import agent_base
 from backend.analyst_api import ask_analyst
-from backend.tracing import set_client_notes, tracing_status
+from backend.tracing import (child_span, set_client_notes, set_span_outputs,
+                             trace_agent_call, tracing_status)
 from backend.llm_provider import provider_status
 from backend.reports_v2 import DIMENSIONS, Reports
 
@@ -293,7 +294,30 @@ def create_app(service=None, reports=None):
         notes = list(question.notes)
         # Explicit: configured by app.sh, so tests and local runs stay off the network.
         if os.getenv('HMDA_ANALYST_API_ID'):
-            served, error = ask_analyst(question)
+            # Trace the forward itself. The analyst runs in the Model API, which
+            # records no traces, so without this a question answered there
+            # produces none at all - the app returns before its own tracing
+            # starts. The remote work is one span; its inner tool and LLM steps
+            # happen in a container that cannot reach the tracking server.
+            outcome = {}
+
+            def via_api():
+                with child_span('analyst_model_api', 'TOOL',
+                                {'deployment': 'hmda-analyst-api',
+                                 'question_chars': len(question.message),
+                                 'history_turns': len(question.history)}) as span:
+                    served, error = ask_analyst(question)
+                    outcome['served'], outcome['error'] = served, error
+                    set_span_outputs(span, {'status': 'ok' if served else 'error',
+                                            'provider': (served or {}).get('provider'),
+                                            'error': error})
+                if served is None:
+                    return {'status': 'error', 'answer': error or 'analyst API unavailable',
+                            'evidence': None}
+                return served
+
+            trace_agent_call(via_api)
+            served, error = outcome.get('served'), outcome.get('error')
             if served is not None:
                 # A Model API does not inherit the project's environment, so if
                 # its key is missing it answers from the local lookup. Prefer a
