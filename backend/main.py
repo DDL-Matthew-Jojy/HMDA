@@ -62,8 +62,16 @@ def _request_agent(path, question=None):
                                      timeout=150, allow_redirects=False)
         response.raise_for_status()
         return response.json()
+    except requests.HTTPError as exc:
+        # Say what came back. 'Unavailable. Retry later.' hid the cause of every
+        # failed handoff, which is how a routing question stayed open for hours.
+        got = exc.response
+        body = (got.text or '')[:160].replace('\n', ' ') if got is not None else ''
+        raise DataUnavailable(
+            f'agent HTTP {got.status_code if got is not None else "?"} '
+            f'{got.headers.get("content-type", "?") if got is not None else ""} :: {body}') from exc
     except (requests.RequestException, ValueError) as exc:
-        raise DataUnavailable('Connected agent is unavailable. Retry later.') from exc
+        raise DataUnavailable(f'agent call failed: {type(exc).__name__}: {str(exc)[:160]}') from exc
 
 
 @asynccontextmanager
@@ -276,13 +284,26 @@ def create_app(service=None, reports=None):
 
     @app.post('/api/analyst')
     def analyst(question: Question):
-        # The browser tried the agent first; if it is here, that failed. Carry
-        # the reason onto the trace so a broken handoff is diagnosable from the
-        # server instead of only from someone's screen.
-        set_client_notes(question.notes)
+        # Ask the agent deployment first. It runs the same analyst on the same
+        # reports, but in its own container, so Domino attributes the trace to
+        # the agent and it appears in the agent's Performance tab. This is how
+        # v1 did it. Falling back keeps the page working when the agent is
+        # down, and records why so the handoff is diagnosable from the trace.
+        notes = list(question.notes)
         if os.getenv('HMDA_ANALYST_AGENT_URL'):
-            return _request_agent('api/analyst', question)
-        return answer(rep, question)
+            try:
+                served = _request_agent('api/analyst', question)
+                if isinstance(served, dict):
+                    served['served_by'] = 'agent'
+                    return served
+            except DataUnavailable as exc:
+                notes.append(str(exc))
+        set_client_notes(notes)
+        result = answer(rep, question)
+        if isinstance(result, dict):
+            result['served_by'] = 'app'
+            result['handoff_notes'] = notes
+        return result
 
     # Lineage -------------------------------------------------------------
     @app.get('/api/lineage')

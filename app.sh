@@ -18,6 +18,11 @@ export HMDA_MODEL_API_ID="${HMDA_MODEL_API_ID:-6b177804974c7f6cdf69e37a}"
 # is correct: this App is not the Agent and should not report as one.
 export HMDA_TRACE_EXPERIMENT="${HMDA_TRACE_EXPERIMENT:-HMDA Analyst Agent}"
 
+# The hmda-analyst Agent deployment. The app forwards analyst questions here so
+# they execute in the agent's container and trace to its Performance tab. This
+# is the route v1 used, server to server with the Domino runtime token.
+export HMDA_ANALYST_AGENT_URL="${HMDA_ANALYST_AGENT_URL:-https://cloud-dogfood.domino.tech/apps-internal/6b2065c879c7ab7dd8acc206}"
+
 APP_LISTEN_PORT="${PORT:-8888}"
 [[ "$APP_LISTEN_PORT" =~ ^[0-9]+$ ]] && (( APP_LISTEN_PORT > 0 && APP_LISTEN_PORT < 65536 )) || { echo 'PORT must be 1-65535'; exit 1; }
 

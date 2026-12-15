@@ -1,27 +1,15 @@
 import { useState } from 'react'
 import { Notice, Panel, State } from '../components/UI'
 import { useApi } from '../lib/api'
-import { askAgent, connectAgent } from '../lib/agentFrame'
 
 type Turn = {question:string, result?:any, error?:string, via?:string, reasons?:string[]}
 
-/** Ask the agent deployment, falling back to this app's own analyst.
- *  Direct fetches to the agent's API return 404 from this page, so the
- *  question goes through a hidden iframe of the agent's own page, which can
- *  reach it. That also means the question runs inside the agent, which is
- *  what puts the trace in the agent's Performance tab. */
-async function askThroughAgent(message:string, history:string[]):Promise<any>{
- const response=await fetch(new URL('api/analyst/agent',document.baseURI),{signal:AbortSignal.timeout(10000)})
- const data=await response.json()
- const bases=(data?.candidates||[]).map((c:any)=>c.base).filter(Boolean)
- if(!bases.length)throw new Error(data?.error||'no agent deployment available')
- await connectAgent(bases)
- return askAgent(message,history)
-}
-
-async function askThisApp(message:string, history:string[], notes:string[]):Promise<any>{
+/** One call to this app, which forwards to the agent deployment server to
+ *  server and falls back to answering here if it cannot. The response says
+ *  which one served it. */
+async function askAnalyst(message:string, history:string[]):Promise<any>{
  const response=await fetch(new URL('api/analyst',document.baseURI),{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({message,history,notes:notes.slice(0,4)}),signal:AbortSignal.timeout(150000)})
+  body:JSON.stringify({message,history}),signal:AbortSignal.timeout(150000)})
  const body=await response.json()
  if(!response.ok)throw new Error(body.error?.message||'Analyst unavailable. Try a supported aggregate question.')
  return body
@@ -35,13 +23,8 @@ export function Analyst({embedded=false,context='overview'}:{embedded?:boolean,c
   setLoading(true);setMessage('')
   setTurns(t=>[...t,{question:text}])
   try{
-   const history=turns.slice(-6).map(t=>t.question)
-   const reasons:string[]=[]
-   let data:any=null,via='app'
-   try{data=await askThroughAgent(text,history);via='agent'}
-   catch(e){reasons.push(`agent: ${e instanceof Error?e.message:'failed'}`)}
-   if(!data)data=await askThisApp(text,history,reasons)
-   setTurns(t=>[...t.slice(0,-1),{question:text,result:data,via,reasons}])
+   const data=await askAnalyst(text,turns.slice(-6).map(t=>t.question))
+   setTurns(t=>[...t.slice(0,-1),{question:text,result:data,via:data.served_by||'app',reasons:data.handoff_notes||[]}])
   }catch(e){setTurns(t=>[...t.slice(0,-1),{question:text,error:e instanceof Error?e.message:'Request failed'}])}
   finally{setLoading(false)}
  }
