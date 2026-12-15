@@ -1,4 +1,5 @@
 """Domino-native agent tracing with a no-op fallback outside Domino runtimes."""
+import contextlib
 from contextlib import contextmanager
 from contextvars import ContextVar
 import os
@@ -72,6 +73,27 @@ def tracing_status():
     return {'tracing': 'unrouted', 'destination': None,
             'error': 'Set DOMINO_AGENT_IS_PROD=true and DOMINO_APP_ID for a deployment, '
                      'or HMDA_TRACE_EXPERIMENT for a Workspace or Job.'}
+
+
+def _question_run():
+    """Attach the trace to an MLflow run, when a named experiment is pinned.
+
+    Domino's Experiments UI lists traces underneath a run: an experiment-level
+    trace is stored and returned by the API, but never shown on screen. A trace
+    created inside an active run carries `mlflow.sourceRun` and appears there.
+
+    Only the named-experiment path opens a run. A deployment that routes to its
+    own agent experiment must not, since a run would redirect the trace away
+    from the Performance tab that reads it.
+    """
+    if not EXPERIMENT:
+        return contextlib.nullcontext()
+    try:
+        import mlflow
+        return mlflow.start_run(run_name='analyst-question')
+    except Exception as exc:
+        _note(f'could not open a run for the trace: {type(exc).__name__}: {exc}')
+        return contextlib.nullcontext()
 
 
 def _load_add_tracing():
@@ -153,7 +175,8 @@ def trace_agent_call(execute):
 
     try:
         traced = add_tracing(name='hmda_analyst_request', span_type='AGENT')(traced_entry)
-        traced()
+        with _question_run():
+            traced()
     except Exception as exc:
         _note(f'trace export failed: {type(exc).__name__}: {exc}')
         if 'result' in state:
