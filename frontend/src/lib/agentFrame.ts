@@ -63,7 +63,11 @@ function load(base:string, timeoutMs:number):Promise<void>{
   window.addEventListener('message',onReady)
   frame=document.createElement('iframe')
   frame.setAttribute('aria-hidden','true');frame.title='hmda-analyst agent'
-  frame.style.cssText='position:absolute;width:0;height:0;border:0;left:-9999px'
+  // Given a real viewport, parked off-screen rather than collapsed. Domino
+  // serves this URL as its own viewer, which renders the agent in a nested
+  // frame; at 0x0 that viewer never lays out, so the agent page never loads
+  // and never reports in. Off-screen keeps it invisible without that.
+  frame.style.cssText='position:fixed;top:0;left:-100000px;width:1024px;height:768px;border:0;visibility:hidden'
   frame.src=new URL(base,location.origin).toString()
   frame.onerror=()=>{clearTimeout(timer);cleanup();reject(new Error('page failed to load'))}
   document.body.appendChild(frame)
