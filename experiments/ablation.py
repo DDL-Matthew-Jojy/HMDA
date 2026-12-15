@@ -30,7 +30,9 @@ DATA = Path('/mnt/data/HMDA-Loan-Analysis/clean-2021-2025')
 REPORTS = Path('/mnt/data/HMDA-Loan-Analysis/reports-v2')
 TARGET = 'denied'
 METRICS = ('roc_auc', 'auc_pr', 'denial_recall', 'denial_precision',
-           'balanced_accuracy', 'brier', 'log_loss', 'accuracy')
+           'balanced_accuracy', 'brier', 'log_loss', 'accuracy',
+           'validation_auc_pr', 'validation_roc_auc',
+           'n_coefficients', 'n_nonzero_coefficients', 'sparsity')
 
 
 def log_run(experiment_id, name, params, metrics, tags):
@@ -52,11 +54,27 @@ def linear_arms(experiment_id, card):
         if family and 'lightgbm' in str(family).lower():
             continue
         hyper = row.get('hyperparameters') or {}
+        # Every family on every axis, so a parallel-coordinates line reaches the
+        # metric instead of being cut off at a hyperparameter it does not carry.
+        # Strength is 1/C, which is 0 when there is no penalty at all; l1_share
+        # is what each penalty actually is: pure L2 is 0, pure L1 is 1.
+        penalty = (row.get('penalty') or 'none').lower()
+        strength = 0.0 if penalty in ('none', '') else 1.0 / float(hyper.get('C', 1.0))
+        l1_share = {'none': 0.0, 'l2': 0.0, 'l1': 1.0}.get(
+            penalty, float(hyper.get('l1_ratio', 0.0)))
         log_run(experiment_id, f'linear:{family}',
-                {'family': family, 'regularisation': family,
-                 'tuned': bool(hyper), **{f'hp.{k}': v for k, v in hyper.items()},
-                 'search_seconds': row.get('seconds'), 'selected_on': 'validation 2024'},
-                {'auc_pr': row.get('score') or row.get('auc_pr')},
+                {'family': family, 'penalty': row.get('penalty'), 'solver': row.get('solver'),
+                 'tuned': bool(hyper), 'penalty_strength': strength, 'l1_share': l1_share,
+                 **{f'hp.{k}': v for k, v in hyper.items()},
+                 'fit_seconds': row.get('fit_seconds'), 'converged': row.get('converged'),
+                 'selected_on': 'validation 2024'},
+                {'auc_pr': row.get('holdout_auc_pr'),
+                 'roc_auc': row.get('holdout_roc_auc'),
+                 'validation_auc_pr': row.get('validation_auc_pr'),
+                 'validation_roc_auc': row.get('validation_roc_auc'),
+                 'n_coefficients': row.get('n_coefficients'),
+                 'n_nonzero_coefficients': row.get('n_nonzero_coefficients'),
+                 'sparsity': row.get('sparsity')},
                 {'ablation': 'linear-regularisation', 'question':
                  'do L1, L2 or elastic net beat the unregularised fit'})
 
@@ -75,9 +93,9 @@ def lightgbm_arms(experiment_id, card, train, validation, holdout, features):
         for calibrated in (False, True):
             if calibrated:
                 model.calibrate(validation[features], validation[TARGET])
-            v_score = model.predict_proba(validation[features])
+            v_score = model.score_denial(validation[features])
             threshold, _ = select_threshold(validation[TARGET], v_score)
-            h_score = model.predict_proba(holdout[features])
+            h_score = model.score_denial(holdout[features])
             metrics = evaluate(holdout[TARGET], h_score, threshold)
             name = f'lightgbm:{label}:{"platt" if calibrated else "raw"}'
             log_run(experiment_id, name,
@@ -105,6 +123,11 @@ def main():
         train = train.sample(n=min(args.rows, len(train)), random_state=20240101)
     validation = pd.read_parquet(DATA / 'validation.parquet', columns=columns)
     holdout = pd.read_parquet(DATA / 'holdout.parquet', columns=columns)
+    if args.rows:
+        # Subsample the eval splits too, so a smoke run exercises scoring and
+        # thresholding end to end without a full-size scoring pass.
+        validation = validation.sample(n=min(args.rows, len(validation)), random_state=20240101)
+        holdout = holdout.sample(n=min(args.rows, len(holdout)), random_state=20240101)
     print(f'train {len(train):,}  validation {len(validation):,}  holdout {len(holdout):,}', flush=True)
 
     mlflow.set_experiment(args.experiment)
