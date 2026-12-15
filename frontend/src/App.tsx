@@ -6,7 +6,7 @@ import { Classifier } from './pages/Classifier'
 import { Analyst } from './pages/Analyst'
 import { Boundary } from './components/Boundary'
 const pages=[
- {id:'overview',name:'Overview',title:'How the Model Performs',description:'Headline results, performance across the data, and what the model is.',component:Overview},
+ {id:'overview',name:'Overview',title:'How the Model Performs',description:'What the model buys you, and the evidence behind it.',component:Overview},
  {id:'model',name:'Model Classifier',title:'Score an Application',description:'Enter an application and get a live prediction from the registered model.',component:Classifier},
  {id:'fairness',name:'Fairness',title:'Fairness and Legal Standard',description:'What the model may not use, what the measurement found, and where it falls short.',component:Fairness},
  {id:'analyst',name:'Analyst',title:'Ask the Analyst',description:'Explore aggregate evidence with a read-only research assistant.',component:Analyst}
