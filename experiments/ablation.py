@@ -86,8 +86,14 @@ def lightgbm_arms(experiment_id, card, train, validation, holdout, features):
 
     for label, params in arms:
         print(f'fitting lightgbm:{label} ...', flush=True)
-        model = LightGBMModel(params=params)
-        model.fit(train[features], train[TARGET], validation[features], validation[TARGET])
+        try:
+            model = LightGBMModel(params=params)
+            model.fit(train[features], train[TARGET], validation[features], validation[TARGET])
+        except Exception as exc:                      # noqa: BLE001
+            # Report and continue: a failed arm should not discard the arms that
+            # already succeeded, which is what losing a 22-minute job costs.
+            print(f'  ARM FAILED lightgbm:{label}: {type(exc).__name__}: {exc}', flush=True)
+            continue
         best_iteration = getattr(model, 'best_iteration_', None)
 
         for calibrated in (False, True):
@@ -107,10 +113,37 @@ def lightgbm_arms(experiment_id, card, train, validation, holdout, features):
                      'what do Optuna and Platt scaling buy'})
 
 
+def smoke(train, validation, holdout, features, rows=40_000):
+    """Run the whole path on a tiny sample before paying for the real fit.
+
+    Job 119 spent 22 minutes before failing on its first scoring call. A fit
+    this small finishes in seconds and exercises the same code: fit, score,
+    threshold, evaluate, calibrate, score again. Nothing is logged; this only
+    decides whether the expensive pass is worth starting.
+    """
+    print(f'smoke pass on {rows:,} rows ...', flush=True)
+    seed = 20240101
+    t = train.sample(n=min(rows, len(train)), random_state=seed)
+    v = validation.sample(n=min(rows, len(validation)), random_state=seed)
+    h = holdout.sample(n=min(rows, len(holdout)), random_state=seed)
+    params = {**DEFAULT_LGBM_PARAMS, 'n_estimators': 60}
+    model = LightGBMModel(params=params, early_stopping_rounds=20)
+    model.fit(t[features], t[TARGET], v[features], v[TARGET])
+    for calibrated in (False, True):
+        if calibrated:
+            model.calibrate(v[features], v[TARGET])
+        threshold, _ = select_threshold(v[TARGET], model.score_denial(v[features]))
+        metrics = evaluate(h[TARGET], model.score_denial(h[features]), threshold)
+        assert metrics.get('roc_auc') is not None, 'smoke pass produced no metrics'
+    print('  smoke pass clean', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--experiment', default='HMDA Model Ablations')
     parser.add_argument('--rows', type=int, default=0, help='subsample train, 0 for all')
+    parser.add_argument('--skip-smoke', action='store_true',
+                        help='skip the tiny validation pass before the real fits')
     args = parser.parse_args()
 
     card = json.loads((REPORTS / 'run.json').read_text())['model_card']
@@ -133,6 +166,8 @@ def main():
     mlflow.set_experiment(args.experiment)
     experiment_id = mlflow.get_experiment_by_name(args.experiment).experiment_id
     linear_arms(experiment_id, card)
+    if not args.skip_smoke:
+        smoke(train, validation, holdout, features)
     lightgbm_arms(experiment_id, card, train, validation, holdout, features)
     print('done')
 
