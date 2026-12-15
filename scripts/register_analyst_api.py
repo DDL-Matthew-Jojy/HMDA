@@ -31,6 +31,12 @@ MODEL_NAME = 'hmda-analyst'
 class HMDAAnalyst(mlflow.pyfunc.PythonModel):
     def load_context(self, context):
         os.environ['HMDA_REPORT_V2_DIR'] = context.artifacts['reports']
+        # Pin the experiment before backend.tracing is imported: it reads this
+        # at import time, and unset it runs untraced. Set here rather than on
+        # the deployment so tracing does not depend on someone remembering a
+        # variable. backend.tracing then opens a run per question, which is
+        # what makes a trace visible in the Experiments UI.
+        os.environ.setdefault('HMDA_TRACE_EXPERIMENT', 'HMDA Analyst Agent')
         from backend.reports_v2 import Reports
         self._reports = Reports()
 
@@ -68,8 +74,31 @@ class HMDAAnalyst(mlflow.pyfunc.PythonModel):
             result = dict(result)
             result['provider'] = status['provider']
             result['provider_label'] = status['provider_label']
+            # Whether this container can reach the tracking server at all is
+            # not observable from outside it, and guessing has been expensive.
+            # Report it with the answer.
+            result['tracing'] = self._tracing_report()
             out.append(result)
         return out
+
+
+    @staticmethod
+    def _tracing_report():
+        report = {}
+        try:
+            import mlflow
+            report['tracking_uri'] = str(mlflow.get_tracking_uri())
+        except Exception as exc:
+            report['tracking_uri'] = f'unavailable: {type(exc).__name__}'
+        try:
+            from backend.tracing import tracing_status
+            report.update(tracing_status())
+        except Exception as exc:
+            report['tracing'] = f'unavailable: {type(exc).__name__}: {exc}'
+        for key in ('MLFLOW_TRACKING_URI', 'DOMINO_API_HOST', 'DOMINO_RUN_ID',
+                    'HMDA_TRACE_EXPERIMENT'):
+            report[key] = os.getenv(key) or None
+        return report
 
 
 def main():
