@@ -120,6 +120,23 @@ function turn(who,text,cls){const d=document.createElement('div');d.className='t
  d.querySelector('.who').textContent=who;d.querySelector('.bubble').textContent=text;log.appendChild(d);
  window.scrollTo(0,document.body.scrollHeight);return d;}
 const BASE=(location.pathname.endsWith('/')?location.pathname:location.pathname+'/');
+// Answer questions posted in by the HMDA app, which embeds this page hidden.
+// The app cannot fetch this API directly - every URL it can construct for this
+// deployment returns 404 - but this page reaches it with a relative path from
+// wherever Domino actually served it. Running the question here is also the
+// point: it executes in the agent, so the trace is the agent's.
+window.addEventListener('message',async e=>{
+ if(e.origin!==location.origin||!e.data||e.data.type!=='hmda-analyst-ask')return;
+ const ask=e.data;const reply=m=>{try{e.source.postMessage(m,e.origin)}catch(err){}};
+ try{
+  const r=await fetch(BASE+'api/analyst',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({message:ask.message,history:ask.history||[]})});
+  const ct=r.headers.get('content-type')||'';
+  if(!ct.includes('application/json'))throw new Error('HTTP '+r.status+', '+ct);
+  reply({type:'hmda-analyst-answer',id:ask.id,ok:r.ok,data:await r.json()});
+ }catch(err){reply({type:'hmda-analyst-answer',id:ask.id,ok:false,error:String(err&&err.message||err)})}
+});
+if(window.parent!==window){try{window.parent.postMessage({type:'hmda-analyst-ready'},location.origin)}catch(e){}}
 const history=[];
 f.addEventListener('submit',async e=>{e.preventDefault();
  const text=q.value.trim();if(!text)return;q.value='';b.disabled=true;
