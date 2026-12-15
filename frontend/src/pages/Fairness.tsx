@@ -34,16 +34,10 @@ function Standard(){
  </Panel>
 }
 
-/** "Joint" on derived_race is not a group. HMDA assigns it when the applicant
- *  and co-applicant report different races, so a rate for it describes a mix of
- *  people rather than anyone's experience, and it cannot be read the way the
- *  named groups can. It is excluded from the group displays and the exclusion
- *  is stated on screen. The published artifacts still contain it: they are the
- *  frozen record, and the analyst still reads them. */
-const COMPOSITE_GROUPS = new Set(['Joint'])
-const named = (rows:any[]) => rows.filter((r:any)=>!COMPOSITE_GROUPS.has(r.group))
-const dropped = (rows:any[]) => rows.filter((r:any)=>COMPOSITE_GROUPS.has(r.group)).map((r:any)=>r.group)
-const CompositeNote = ({names}:{names:string[]}) => names.length
+/** The API drops composite race groups and names them in `omitted_groups`.
+ *  Filtering per component is how "Joint" survived in one chart after being
+ *  removed from two tables, so the page only reports what the API dropped. */
+const CompositeNote = ({names}:{names:string[]}) => names?.length
   ? <p className="chart-note">{names.join(', ')} {names.length>1?'are':'is'} not shown: HMDA assigns {names.length>1?'these':'this'} when the applicant and co-applicant report different races, so the row describes a mix of people rather than one group. The published reports still include {names.length>1?'them':'it'}.</p>
   : null
 
@@ -62,6 +56,7 @@ function Performance(){
  // invited the false reading that the model undercounts every group: the
  // flagged rate is a function of the 0.28 threshold, not of accuracy.
  const chart=rows.map((r:any)=>({name:r.group,actual_denial_rate:r.actual_denial_rate,mean_denial_score:r.mean_denial_score}))
+ const omittedPerf=performance.data?.omitted_groups||[]
  const worst=rows.reduce((a:any,r:any)=>!a||Math.abs((r.calibration_ratio??1)-1)>Math.abs((a.calibration_ratio??1)-1)?r:a,null)
  return <Panel title="Predicted risk against what happened"
    subtitle="Pick a dimension. Groups come from HMDA fields held out of training — they label rows for monitoring and are never model inputs.">
@@ -72,6 +67,7 @@ function Performance(){
    </div>
   </State>
   <State request={performance}>
+   <CompositeNote names={omittedPerf}/>
    <p className="chart-note">These two bars should agree. <strong>Observed denial rate</strong> is what actually happened in the 2025 holdout; <strong>average predicted risk</strong> is the mean probability the model assigned to that group. Where they line up, the model has the level roughly right.</p>
    <Chart data={chart} percent horizontal height={Math.max(230,chart.length*52)} series={[
      {key:'actual_denial_rate',name:'Observed denial rate',color:blue},
@@ -95,9 +91,8 @@ function Measured(){
  const dimensions=useApi('dimensions')
  const [dimension,setDimension]=useState('derived_race')
  const fairness=useApi(`fairness?dimension=${dimension}`)
- const shown=(fairness.data?.rows||[]).filter((r:any)=>!r.reporting_gap)
- const rows=named(shown)
- const omitted=dropped(shown)
+ const rows=(fairness.data?.rows||[]).filter((r:any)=>!r.reporting_gap)
+ const omitted=fairness.data?.omitted_groups||[]
  const chart=rows.map((r:any)=>({name:r.group,false_positive_rate:r.false_positive_rate,denial_recall:r.denial_recall}))
  return <Panel title="Measured outcomes by group"
    subtitle="Error rates, calibration and treatment equality on the 2025 holdout.">
@@ -128,9 +123,8 @@ function Decomposition(){
  const [dimension,setDimension]=useState('derived_race')
  const bias=useApi(`bias?dimension=${dimension}`)
  const dimensions=useApi('dimensions')
- const allGroups=bias.data?.rows||[]
- const groups=named(allGroups)
- const omittedBias=dropped(allGroups)
+ const groups=bias.data?.rows||[]
+ const omittedBias=bias.data?.omitted_groups||[]
  return <Panel title="Does the model add disparity, or reflect it?"
    subtitle="Separating the gap already present in the data from the gap the model introduces.">
   <State request={dimensions}>

@@ -100,6 +100,29 @@ async def _lifespan(_app):
     yield
 
 
+# "Joint" is not a group. HMDA assigns it when the applicant and co-applicant
+# report different races, so the row is a mix of people rather than anyone's
+# experience and cannot be read beside the named groups. Dropped here, at the
+# API, so every surface in the app is consistent: filtering it per component is
+# how it survived in one chart after being removed from two tables. The
+# published artifacts keep it, and the response names what was dropped so the
+# page can say so rather than silently showing a shorter list.
+COMPOSITE_GROUPS = {'Joint'}
+
+
+def without_composite_groups(report):
+    rows = report.get('rows')
+    if not isinstance(rows, list):
+        return report
+    dropped = sorted({row.get('group') for row in rows
+                      if row.get('group') in COMPOSITE_GROUPS})
+    if dropped:
+        report = dict(report)
+        report['rows'] = [row for row in rows if row.get('group') not in COMPOSITE_GROUPS]
+    report['omitted_groups'] = dropped
+    return report
+
+
 def create_app(service=None, reports=None):
     app = FastAPI(title='HMDA Mortgage Intelligence', docs_url=None, redoc_url=None,
                   openapi_url='/api/openapi.json', lifespan=_lifespan)
@@ -152,7 +175,7 @@ def create_app(service=None, reports=None):
     def performance(dimension: DIMENSION = 'derived_race',
                     min_samples: int = Query(0, ge=0, le=10_000_000)):
         """Model performance by group. Descriptive: the model never sees these fields."""
-        report = rep.fairness(dimension, min_samples=min_samples)
+        report = without_composite_groups(rep.fairness(dimension, min_samples=min_samples))
         report['note'] = ('Groups are reported from HMDA demographic fields held out of the '
                           'model. They label rows for monitoring; they are not model inputs.')
         return report
@@ -212,7 +235,7 @@ def create_app(service=None, reports=None):
     @app.get('/api/fairness')
     def fairness(dimension: DIMENSION = 'derived_race',
                  min_samples: int = Query(0, ge=0, le=10_000_000)):
-        return rep.fairness(dimension, min_samples=min_samples)
+        return without_composite_groups(rep.fairness(dimension, min_samples=min_samples))
 
     @app.get('/api/fairness/glossary')
     def fairness_glossary():
@@ -224,7 +247,7 @@ def create_app(service=None, reports=None):
 
     @app.get('/api/bias')
     def bias(dimension: DIMENSION = 'derived_race'):
-        return rep.bias(dimension)
+        return without_composite_groups(rep.bias(dimension))
 
     # Analyst -------------------------------------------------------------
     @app.get('/api/analyst/status')
